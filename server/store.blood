@@ -1,0 +1,263 @@
+/// What Vein remembers: the latest payload of every topic and a short history of each.
+namespace vein
+
+/// Bytes of text sent with a live message. The whole payload is one request away.
+priv const PREVIEW_BYTES: u64 = 4096
+priv const SHORTEST_PREVIEW: u64 = 256
+priv const SAMPLE_BYTES: u64 = 1024
+priv const HISTORY_SAMPLES: u64 = 200
+/// Bounds one topic's history, so a chatty topic with long messages cannot eat the memory.
+priv const HISTORY_BYTES: u64 = 65_536
+priv const MAX_TOPICS: u64 = 20_000
+
+/// What a sample costs beside its text.
+priv const SAMPLE_COST: u64 = 160
+
+priv struct Topic {
+    last: wire.Msg,
+    /// `None` once it was dropped to make room. The preview in `last` stays.
+    payload: Option<Vec<u8>>,
+    history: std.VecDeque<wire.Sample>,
+    history_bytes: u64,
+}
+
+/// One sample's place in the order of arrival over all topics.
+@derive(Copy)
+priv struct Arrival { slot: u64, seq: u64 }
+
+priv struct State {
+    seq: u64,
+    index: Map<str, u64>,
+    topics: Vec<Topic>,
+    /// Oldest first. Entries whose sample is already gone are skipped, and swept out now and then.
+    arrivals: std.VecDeque<Arrival>,
+    samples: u64,
+    /// Bytes held by all previews, payloads and histories, and the most they may hold.
+    held: u64,
+    budget: u64,
+    link: wire.Link,
+}
+
+/// The type of a payload: images by their first bytes, then valid UTF-8 without NULs as text.
+pub fn kind_of(b: [u8]) -> str {
+    if std.bytes.starts_with(b, b"\xff\xd8\xff") { return "image/jpeg" }
+    if std.bytes.starts_with(b, b"\x89PNG\r\n\x1a\n") { return "image/png" }
+    if std.bytes.starts_with(b, b"GIF8") { return "image/gif" }
+    if b.len() > 12 && std.bytes.starts_with(b, b"RIFF") && std.bytes.starts_with(b[8..b.len()], b"WEBP") {
+        return "image/webp"
+    }
+    if std.bytes.find_byte(b, 0, b.len(), 0) < b.len() { return "binary" }
+    match (try std.bytes.validate_utf8(b)) {
+        .Ok(_) => "text"
+        .Err(_) => "binary"
+    }
+}
+
+/// At most `max` bytes of `text`, never splitting a character.
+priv fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { text.clone() } else { text[0..text.floor_char_boundary(max)].clone() }
+}
+
+pub shareable service Store {
+    /// Records one message and returns what to stream, or `None` when it says nothing new.
+    fn record(m: vein.mqtt.Publish, at: i64, replay: bool) -> Option<wire.Msg>
+    fn snapshot(now: i64) -> wire.Snapshot
+    fn history(topic: str) -> Vec<wire.Sample>
+    fn payload(topic: str) -> Option<Vec<u8>>
+    fn set_link(up: bool, detail: str, at: i64) -> wire.Link
+}
+
+priv fn new_state(broker: str, started: i64, budget: u64) -> std.sync.Mutex<State> {
+    std.sync.Mutex.new<State>(State {
+        seq: 0,
+        index: Map.new<str, u64>(),
+        topics: [],
+        arrivals: std.VecDeque.new<Arrival>(),
+        samples: 0,
+        held: 0,
+        budget,
+        link: wire.Link { up: false, broker: broker.clone(), detail: "connecting", since: started },
+    })
+}
+
+/// `budget` bounds the bytes held by previews, payloads and histories together.
+pub layer Store.Memory(broker: str, started: i64, budget: u64): Store {
+    let state: std.sync.Mutex<State> = new_state(broker, started, budget)
+
+    fn record(m: vein.mqtt.Publish, at: i64, replay: bool) -> Option<wire.Msg> {
+        state.with { mut s => State.record(mut s, m, at, replay) }
+    }
+
+    fn snapshot(now: i64) -> wire.Snapshot {
+        state.with { mut s =>
+            let topics: Vec<wire.Msg> = []
+            let most = s.preview_limit()
+            for t in s.topics { topics.push(wire.Msg { text: clip(t.last.text, most), ..t.last.clone() }) }
+            wire.Snapshot { seq: s.seq, started, now, link: s.link.clone(), topics }
+        }
+    }
+
+    fn history(topic: str) -> Vec<wire.Sample> {
+        state.with { mut s =>
+            let out: Vec<wire.Sample> = []
+            if s.index.lookup(topic) is .Some(i) {
+                for k in 0..s.topics[i].history.len() {
+                    if s.topics[i].history.get(k) is .Some(sample) { out.push(sample.to_owned()) }
+                }
+            }
+            out
+        }
+    }
+
+    fn payload(topic: str) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            match s.index.lookup(topic) {
+                .Some(i) => s.topics[i].payload.clone()
+                .None => .None
+            }
+        }
+    }
+
+    fn set_link(up: bool, detail: str, at: i64) -> wire.Link {
+        state.with { mut s =>
+            s.link.up = up
+            s.link.detail = detail.clone()
+            s.link.since = at
+            s.link.clone()
+        }
+    }
+}
+
+/// Previews get shorter with thousands of topics, so all of them together stay near a quarter of the budget.
+priv fn State.preview_limit(s: State) -> u64 {
+    std.num.max(SHORTEST_PREVIEW, std.num.min(PREVIEW_BYTES, s.budget / 4 / (s.topics.len() + 1)))
+}
+
+priv fn State.record(mut s: State, m: vein.mqtt.Publish, at: i64, replay: bool) -> Option<wire.Msg> {
+    let found = s.index.lookup(m.topic)
+    // After a reconnect the broker repeats every retained message. Only changed ones are news.
+    if replay && found is .Some(i) && s.topics[i].payload is .Some(old) && std.bytes.eq(old.view_of(), m.payload.view_of()) {
+        return .None
+    }
+    if found is .None && s.topics.len() >= MAX_TOPICS { return .None }
+
+    s.seq += 1
+    let kind = kind_of(m.payload.view_of())
+    let whole: str = if kind == "text" { std.text.from_utf8_lossy(m.payload.view_of()) } else { "" }
+    let size = m.payload.len()
+    let msg = wire.Msg {
+        seq: s.seq,
+        topic: m.topic.clone(),
+        text: clip(whole, s.preview_limit()),
+        size,
+        kind: kind.clone(),
+        qos: m.qos,
+        retain: m.retain,
+        replay,
+        count: 1,
+        at,
+    }
+    let sample = wire.Sample { seq: s.seq, text: clip(whole, SAMPLE_BYTES), size, kind, replay, at }
+    let slot: u64 = match found {
+        .Some(i) => {
+            msg.count = s.topics[i].last.count + 1
+            s.held -= s.topics[i].last.text.len()
+            s.topics[i].last = msg.clone()
+            s.drop_payload(i)
+            s.topics[i].payload = .Some(m.payload.clone())
+            i
+        }
+        .None => {
+            s.index.insert(m.topic.clone(), s.topics.len())
+            s.topics.push(Topic {
+                last: msg.clone(),
+                payload: .Some(m.payload.clone()),
+                history: std.VecDeque.new<wire.Sample>(),
+                history_bytes: 0,
+            })
+            s.topics.len() - 1
+        }
+    }
+    s.held += msg.text.len() + size + SAMPLE_COST + sample.text.len()
+    s.samples += 1
+    s.topics[slot].history_bytes += sample.text.len()
+    s.topics[slot].history.push_back(move sample)
+    s.arrivals.push_back(Arrival { slot, seq: s.seq })
+    while s.topics[slot].history.len() > HISTORY_SAMPLES
+        || (s.topics[slot].history_bytes > HISTORY_BYTES && s.topics[slot].history.len() > 1)
+    {
+        s.drop_oldest(slot)
+    }
+    s.make_room(slot)
+    if s.arrivals.len() > s.samples * 2 + 1024 { s.sweep() }
+    .Some(msg)
+}
+
+priv fn State.drop_oldest(mut s: State, slot: u64) {
+    if s.topics[slot].history.pop_front() is .Some(old) {
+        s.topics[slot].history_bytes -= old.text.len()
+        s.held -= SAMPLE_COST + old.text.len()
+        s.samples -= 1
+    }
+}
+
+priv fn State.drop_payload(mut s: State, slot: u64) {
+    if s.topics[slot].payload is .Some(old) { s.held -= old.len() }
+    s.topics[slot].payload = .None
+}
+
+/// The sequence number of a topic's oldest sample.
+priv fn State.oldest(s: State, slot: u64) -> u64 {
+    if s.topics[slot].history.get(0) is .Some(x) { x.seq } else { s.seq + 1 }
+}
+
+/// Forgets the oldest samples of any topic, then the biggest payloads, until the budget holds.
+/// Every topic keeps its last sample, and `current` keeps the payload that just arrived.
+priv fn State.make_room(mut s: State, current: u64) {
+    while s.held > s.budget {
+        let .Some(a) = s.arrivals.pop_front() else { break }
+        while s.topics[a.slot].history.len() > 1 && s.oldest(a.slot) <= a.seq { s.drop_oldest(a.slot) }
+    }
+    while s.held > s.budget {
+        let big = current
+        let most: u64 = 0
+        for i in 0..s.topics.len() {
+            if i != current && s.topics[i].payload is .Some(p) && p.len() > most { big = i; most = p.len() }
+        }
+        if big == current { break }
+        s.drop_payload(big)
+    }
+}
+
+/// Rebuilds the order of arrival without the samples that are gone.
+priv fn State.sweep(mut s: State) {
+    let kept = std.VecDeque.new<Arrival>()
+    while s.arrivals.pop_front() is .Some(a) {
+        if s.oldest(a.slot) <= a.seq { kept.push_back(a) }
+    }
+    s.arrivals = kept
+}
+
+test "all topics share one budget, and the oldest samples go first" {
+    let budget: u64 = 100_000
+    let s = State {
+        seq: 0, index: Map.new<str, u64>(), topics: [], arrivals: std.VecDeque.new<Arrival>(), samples: 0, held: 0, budget,
+        link: wire.Link { up: true, broker: "b", detail: "", since: 0 },
+    }
+    let long = std.text.repeat("x", 1000)
+    for i in 0..20_000u64 {
+        let m = vein.mqtt.Publish { topic: "t${i % 7}", payload: std.bytes.of_str(long), qos: 0, retain: false, id: 0 }
+        let _ = s.record(m, 0, false)
+        assert s.held <= budget && s.arrivals.len() <= s.samples * 2 + 1025
+    }
+    // The sum kept along the way is the sum of what is there.
+    let real: u64 = 0
+    let least: u64 = 20_000
+    for t in s.topics {
+        if t.payload is .Some(p) { real += p.len() }
+        real += t.last.text.len() + t.history_bytes + t.history.len() * SAMPLE_COST
+        if t.history.len() < least { least = t.history.len() }
+    }
+    assert real == s.held && real > budget - 2000
+    assert least >= 10
+}

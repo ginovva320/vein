@@ -1,0 +1,139 @@
+/// Vein serves its page, a snapshot of every topic, and a live event stream.
+namespace vein
+
+priv const SNAPSHOT: u32 = 1
+priv const HISTORY: u32 = 2
+priv const PAYLOAD: u32 = 3
+priv const STREAM: u32 = 4
+priv const HEALTH: u32 = 5
+priv const PAGE: u32 = 6
+priv const ASSET: u32 = 7
+
+priv const CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data: blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+
+@derive(http.Query)
+priv struct TopicQuery { topic: str }
+
+priv layer Exchange.Vein(root: str): http.Exchange needs { Store, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/snapshot", SNAPSHOT)?
+        b.add(.Get, "/api/history", HISTORY)?
+        b.add(.Get, "/api/payload", PAYLOAD)?
+        b.add(.Get, "/api/stream", STREAM)?
+        b.add(.Get, "/healthz", HEALTH)?
+        b.add(.Get, "/", PAGE)?
+        b.add(.Get, "/{file}", ASSET)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(answer) }
+        match meta.route_id {
+            SNAPSHOT => .Reply(http.Response.json(200, Store.snapshot(now_ms())))
+            HISTORY => match topic_of(req) {
+                .Some(topic) => .Reply(http.Response.json(200, Store.history(topic)))
+                .None => .Reply(http.Response.status(400))
+            }
+            PAYLOAD => .Reply(payload_response(req))
+            STREAM => {
+                if !http.SseHub.subscribe(meta.conn_id, FEED) { return .Reply(http.Response.status(503)) }
+                .Sse {
+                    head: http.ResponseHead.sse(),
+                    config: http.SseConfig { max_queue_bytes: 4_194_304, heartbeat_ms: 15_000 },
+                }
+            }
+            HEALTH => .Reply(http.Response.text(200, "ok"))
+            _ => {
+                let path = std.text.from_utf8_lossy(req.path())
+                .Reply(http.serve_file(
+                    std.path.OsPath.from_str(root),
+                    path,
+                    req,
+                    http.FileOptions { cache_control: .Some("no-cache") },
+                ))
+            }
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Content-Security-Policy", CSP) ?? ()
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+        head.headers.set("Referrer-Policy", "no-referrer") ?? ()
+    }
+}
+
+priv fn topic_of(req: http.Request) -> Option<str> {
+    let raw = std.text.from_utf8_lossy(req.query())
+    match (try http.parse_query<TopicQuery>(raw)) {
+        .Ok(q) => .Some(q.topic.clone())
+        .Err(_) => .None
+    }
+}
+
+/// The whole latest payload. Only images keep their type, so a message can never run as a page.
+priv fn payload_response(req: http.Request) -> http.Response needs { Store } {
+    let topic = topic_of(req) ?? return http.Response.status(400)
+    let bytes = Store.payload(topic) ?? return http.Response.status(404)
+    let kind = kind_of(bytes.view_of())
+    let shown: str = match kind {
+        "text" => "text/plain; charset=utf-8"
+        "binary" => "application/octet-stream"
+        _ => kind.clone()
+    }
+    http.Response.bytes(200, move bytes).with_content_type(shown).with_header("Cache-Control", "no-store")
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn port_setting(name: str, fallback: u16) -> u16 needs { std.sys.Env, std.sys.Stdio } {
+    let text = setting(name, "$fallback")
+    let n = std.num.parse_u64(text) ?? 0
+    if n == 0 || n > 65_535 {
+        std.sys.Stdio.eprintln("$name is not a port, using $fallback")
+        return fallback
+    }
+    n.to_u16()
+}
+
+/// A size in bytes from a setting in megabytes.
+priv fn megabytes_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env, std.sys.Stdio } {
+    let n = std.num.parse_u64(setting(name, "$fallback")) ?? 0
+    if n == 0 || n > 65_536 {
+        std.sys.Stdio.eprintln("$name is not a size in megabytes, using $fallback")
+        return fallback * 1_048_576
+    }
+    n * 1_048_576
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 2048 }) } {
+        let host = setting("MQTT_HOST", "localhost")
+        let mqtt_port = port_setting("MQTT_PORT", 1883)
+        let started = now_ms()
+        let broker = Broker {
+            host: host.clone(),
+            port: mqtt_port,
+            login: vein.mqtt.Login {
+                client_id: "vein-${std.rand.below(1_000_000_000) ?? 0}",
+                username: setting("MQTT_USERNAME", ""),
+                password: setting("MQTT_PASSWORD", ""),
+            },
+        }
+        let port = port_setting("PORT", 8080)
+        provide { http.WorkerLane.None, http.PipeLane.None, http.Ticker.None, Store.Memory("$host:$mqtt_port", started, megabytes_setting("HISTORY_MB", 64)), Exchange.Vein(setting("WEB_DIR", "web")) } {
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.ANY_ADDR, port, drain_ms: 1000 })?
+            defer handle.release()
+            std.sys.Stdio.eprintln("serving on port $port")
+            scope {
+                let listener = fork { listen(broker) }
+                defer listener.cancel()
+                server.run_on_signals(signals)?
+            }
+        }
+    }
+    0
+}

@@ -1,0 +1,374 @@
+/// Everything the page knows. It comes from one snapshot plus one event stream; nothing is sent back.
+namespace page
+
+pub const FEED_KEEP: u64 = 1000
+pub const FEED_SHOWN: u64 = 150
+pub const ROWS_SHOWN: u64 = 600
+pub const HISTORY_KEEP: u64 = 200
+
+@derive(Copy)
+pub enum Msg {
+    Search, SearchKey, TreeKey,
+    Row(u64), Arrow(u64),
+    OpenTopic(u64), OpenFeed, CloseFeed, Back,
+    Pause, Raw,
+    Settings, SetClock(bool), SetTheme(Theme), SetStats(bool),
+    CopyTopic, CopyPayload,
+    /// Chart the number in this piece of the JSON payload.
+    Chart(u64),
+    TraceMove, TraceLeave, TraceClick,
+    PlotMove, PlotLeave,
+}
+
+@derive(Copy, Eq)
+pub enum Theme { System, Light, Dark }
+
+/// The name kept in the browser and put on the page for the stylesheet.
+pub fn Theme.name(t: Theme) -> str { match t { .System => "", .Light => "light", .Dark => "dark" } }
+pub fn Theme.from_name(name: str) -> Theme { match name { "light" => .Light, "dark" => .Dark, _ => .System } }
+
+pub struct Topic {
+    pub last: wire.Msg,
+    pub stats: bool,
+}
+
+pub struct FeedItem {
+    pub seq: u64,
+    pub topic: u64,
+    pub text: str,
+    pub at: i64,
+    pub replay: bool,
+}
+
+pub struct Past {
+    pub seq: u64,
+    pub at: i64,
+    pub replay: bool,
+    pub text: str,
+    pub kind: str,
+    pub size: u64,
+    /// The charted value in this message, if it has one.
+    pub value: Option<f64>,
+}
+
+/// A quarter second of the strip that had messages.
+@derive(Copy)
+pub struct Beat {
+    pub slot: i64,
+    pub n: u64,
+    pub stats: u64,
+    pub topic: u64,
+}
+
+@derive(Copy)
+pub struct Reading { pub at: i64, pub v: f64 }
+
+@derive(Copy, Eq)
+pub enum Copied { Topic, Payload }
+
+pub struct State {
+    pub topics: Vec<Topic>,
+    pub index: Map<str, u64>,
+    /// Topic indexes sorted for the tree.
+    pub order: Vec<u64>,
+    pub live: u64,
+    pub feed: Vec<FeedItem>,
+    pub seq: u64,
+    pub waiting: Vec<wire.Msg>,
+    pub ready: bool,
+    pub link: wire.Link,
+
+    pub filter: str,
+    pub folds: Folds,
+    pub rows: Vec<Row>,
+    pub row_of: Map<str, u64>,
+    pub cursor: Option<u64>,
+    /// Topics that got a message since the last redraw.
+    pub beaten: Vec<u64>,
+    pub grew: bool,
+    pub painting: bool,
+
+    pub base: str,
+    pub selected: Option<str>,
+    /// Goes up with every selection, so an answer for an earlier one is recognised.
+    pub visit: u32,
+    pub feed_open: bool,
+    pub paused: bool,
+    pub show_stats: bool,
+    pub raw: bool,
+    pub copied: Option<Copied>,
+    pub copy_failed: bool,
+
+    /// The selected topic as drawn. While paused these stay put and `held` fills up instead.
+    pub shown: Option<wire.Msg>,
+    pub whole: Option<str>,
+    pub parts: Vec<Piece>,
+    pub is_json: bool,
+    pub image: Option<str>,
+    pub history: Vec<Past>,
+    pub held: Vec<Past>,
+    pub series: Option<str>,
+    pub plot: Option<web.Rect>,
+    pub plot_x: Option<f64>,
+    pub plot_tip: str,
+
+    pub beats: Vec<Beat>,
+    /// Messages in each of the last sixty seconds.
+    pub seconds: Vec<(i64, u64)>,
+    pub rate: u64,
+    pub trace: Option<web.ResizeEvent>,
+    pub hover: Option<f64>,
+    pub last_x: f64,
+    pub tip: str,
+
+    /// Unix milliseconds minus the frame clock, and the server's clock minus ours.
+    pub epoch: f64,
+    pub skew: f64,
+    pub frame: f64,
+    pub drawn: f64,
+    pub clock: Clock,
+    pub settings: bool,
+    pub theme: Theme,
+    /// Whether the device asks for dark.
+    pub device_dark: bool,
+    pub calm: bool,
+    pub narrow: bool,
+}
+
+pub fn State.new() -> State {
+    State {
+        topics: [], index: Map.new(), order: [], live: 0, feed: [], seq: 0, waiting: [], ready: false,
+        link: wire.Link { up: false, broker: "", detail: "", since: 0 },
+        filter: "", folds: Folds { open: Set.new<str>(), closed: Set.new<str>() }, rows: [], row_of: Map.new(),
+        cursor: .None, beaten: [], grew: false, painting: false,
+        base: "/", selected: .None, visit: 0, feed_open: false, paused: false, show_stats: false, raw: false,
+        copied: .None, copy_failed: false,
+        shown: .None, whole: .None, parts: [], is_json: false, image: .None, history: [], held: [], series: .None,
+        plot: .None, plot_x: .None, plot_tip: "",
+        beats: [], seconds: [], rate: 0, trace: .None, hover: .None, last_x: -99.0, tip: "",
+        epoch: 0.0, skew: 0.0, frame: 0.0, drawn: 0.0, clock: Clock { zone: 0, twelve: true },
+        settings: false, theme: .System, device_dark: false, calm: false, narrow: false,
+    }
+}
+
+/// The server's clock, which is what every `at` was read from.
+pub fn State.now(s: State) -> f64 { s.epoch + s.frame + s.skew }
+pub fn State.when(s: State, at: i64) -> str { when_text(at, s.now().to_i64(), s.clock) }
+
+pub fn State.dark(s: State) -> bool { match s.theme { .System => s.device_dark, .Light => false, .Dark => true } }
+
+pub fn State.selected_index(s: State) -> Option<u64> {
+    let .Some(topic) = s.selected else { return .None }
+    s.index.lookup(topic)
+}
+
+/// The text of the shown message: whole when it was longer than a preview.
+pub fn State.shown_text(s: State) -> str {
+    if s.whole is .Some(w) { return w.clone() }
+    if s.shown is .Some(m) { m.text.clone() } else { "" }
+}
+
+priv fn past_of(s: State, seq: u64, at: i64, replay: bool, text: str, kind: str, size: u64) -> Past {
+    Past { seq, at, replay, text: text.clone(), kind: kind.clone(), size, value: reading(text, kind, s.series) }
+}
+
+/// Folds new messages into the state. Anything the snapshot already covered is dropped.
+pub fn State.take(mut s: State, list: Vec<wire.Msg>) {
+    let chosen = s.selected_index()
+    for m in list {
+        if m.seq <= s.seq { continue }
+        s.seq = m.seq
+        let stats = is_stats(m.topic)
+        let i = s.put(m)
+        if chosen.is_none() && s.selected.is_some() { chosen = s.selected_index() }
+        if !s.paused { s.push_feed(m, i) }
+        if !m.replay {
+            s.beat(m.at, stats, i)
+            if !stats { s.count_second(m.at / 1000) }
+        }
+        s.beaten.push(i)
+        if chosen == .Some(i) {
+            let past = past_of(s, m.seq, m.at, m.replay, m.text, m.kind, m.size)
+            if s.paused { s.held.push(past) } else { s.history.push(past) }
+        }
+    }
+    trim_front(mut s.history, HISTORY_KEEP)
+    trim_front(mut s.held, HISTORY_KEEP)
+    if s.feed.len() > FEED_KEEP * 3 / 2 { trim_front(mut s.feed, FEED_KEEP) }
+}
+
+priv fn trim_front<T>(mut v: Vec<T>, keep: u64) {
+    if v.len() > keep { v.drop_front(v.len() - keep) }
+}
+
+/// Stores the latest message of a topic and answers the topic's index.
+priv fn State.put(mut s: State, m: wire.Msg) -> u64 {
+    if s.index.lookup(m.topic) is .Some(i) {
+        s.topics[i].last = m.clone()
+        return i
+    }
+    let i = s.topics.len()
+    let stats = is_stats(m.topic)
+    s.topics.push(Topic { last: m.clone(), stats })
+    s.index.insert(m.topic.clone(), i)
+    s.order.push(i)
+    if !stats { s.live = s.live + 1 }
+    s.grew = true
+    i
+}
+
+priv fn State.push_feed(mut s: State, m: wire.Msg, topic: u64) {
+    s.feed.push(FeedItem { seq: m.seq, topic, text: summary(m.text, m.kind, m.size, 400), at: m.at, replay: m.replay })
+}
+
+priv fn State.beat(mut s: State, at: i64, stats: bool, topic: u64) {
+    let slot = at / 250
+    let last = s.beats.len()
+    if last == 0 || s.beats[last - 1].slot < slot {
+        s.beats.push(Beat { slot, n: 0, stats: 0, topic })
+        last = last + 1
+    }
+    let b = s.beats[last - 1]
+    if stats { b.stats = b.stats + 1 } else { b.n = b.n + 1; b.topic = topic }
+    s.beats[last - 1] = b
+}
+
+priv fn State.count_second(mut s: State, second: i64) {
+    let last = s.seconds.len()
+    if last > 0 && s.seconds[last - 1].0 >= second {
+        s.seconds[last - 1] = (s.seconds[last - 1].0, s.seconds[last - 1].1 + 1)
+    } else {
+        s.seconds.push((second, 1))
+    }
+}
+
+/// Messages in the last minute; answers whether the number changed.
+pub fn State.refresh_rate(mut s: State) -> bool {
+    let cut = s.now().to_i64() / 1000 - 60
+    let old = 0u64
+    while old < s.seconds.len() && s.seconds[old].0 <= cut { old = old + 1 }
+    if old > 0 { s.seconds.drop_front(old) }
+    let sum: u64 = 0
+    for x in s.seconds { sum = sum + x.1 }
+    let moved = sum != s.rate
+    s.rate = sum
+    moved
+}
+
+pub fn State.load(mut s: State, snap: wire.Snapshot) {
+    s.skew = 0.0
+    s.skew = snap.now.to_f64() - s.now()
+    if snap.seq < s.seq {
+        // Vein itself restarted.
+        s.topics.clear()
+        s.index.clear()
+        s.order.clear()
+        s.feed.clear()
+        s.live = 0
+    }
+    for m in snap.topics { let _ = s.put(m) }
+    if s.feed.is_empty() {
+        let by_time: Vec<u64> = []
+        for i in 0..snap.topics.len() { by_time.push(i) }
+        by_time.sort_by { (a: u64, b: u64) -> Ordering => snap.topics[a].seq.cmp(snap.topics[b].seq) }
+        trim_front(mut by_time, FEED_KEEP)
+        for i in by_time { s.push_feed(snap.topics[i], s.index.lookup(snap.topics[i].topic) ?? 0) }
+    }
+    s.seq = snap.seq
+    s.link = snap.link.clone()
+    s.ready = true
+    let waiting = std.mem.replace(mut s.waiting, [])
+    s.take(waiting)
+    s.grew = true
+    s.settle_tree()
+}
+
+/// Rebuilds the rows when topics, the filter or the folds changed.
+pub fn State.layout_tree(mut s: State) {
+    let names: Vec<str> = []
+    for t in s.topics { names.push(t.last.topic.clone()) }
+    if s.grew {
+        s.order.sort_by { (a: u64, b: u64) -> Ordering => by_level(names[a], names[b]) }
+        s.grew = false
+    }
+    let before = std.mem.replace(mut s.rows, [])
+    s.rows = layout(names, s.order, s.filter.trim(), s.folds)
+    for r in mut s.rows {
+        if s.row_of.lookup(r.path) is .Some(old) { if old < before.len() { r.beats = before[old].beats } }
+    }
+    s.row_of.clear()
+    for i in 0..s.rows.len() { s.row_of.insert(s.rows[i].path.clone(), i) }
+    if s.cursor is .Some(c) {
+        let last = std.num.min(s.rows.len(), ROWS_SHOWN)
+        s.cursor = if last == 0 { .None } else { .Some(std.num.min(c, last - 1)) }
+    }
+}
+
+/// Brings the tree up to date with the messages taken since the last redraw.
+pub fn State.settle_tree(mut s: State) {
+    if s.grew { s.layout_tree() }
+    let done: Set<u64> = Set.new<u64>()
+    let beaten = std.mem.replace(mut s.beaten, [])
+    for i in beaten {
+        if !done.insert(i) { continue }
+        // A closed branch beats for the topics hidden inside it.
+        let path: str = s.topics[i].last.topic.clone()
+        let exact = true
+        while true {
+            if s.row_of.lookup(path) is .Some(r) {
+                if exact || !s.rows[r].is_open { s.rows[r].beats = s.rows[r].beats + 1 }
+                break
+            }
+            let cut = std.text.rfind(path, "/") catch { NotFound { .. } => break }
+            path = path[0..cut].clone()
+            exact = false
+        }
+    }
+}
+
+/// Shows the latest message of the selected topic.
+pub fn State.show_latest(mut s: State) {
+    s.shown = .None
+    s.whole = .None
+    if s.selected_index() is .Some(i) { s.shown = .Some(s.topics[i].last.clone()) }
+    s.read_shown()
+}
+
+/// Works out how the shown payload reads: as JSON with its changes marked, as a picture, or as is.
+pub fn State.read_shown(mut s: State) {
+    s.parts = []
+    s.is_json = false
+    s.image = .None
+    let .Some(m) = s.shown else { return }
+    let url = "/api/payload?topic=${encoded(m.topic)}&v=${m.seq}"
+    if m.kind.starts_with("image/") { s.image = .Some(url); return }
+    if m.kind != "text" { return }
+    let text = s.shown_text()
+    s.image = image_url(text)
+    if s.image.is_some() { return }
+    let .Some(now) = pieces(text) else { return }
+    if s.history.len() > 1 {
+        let old = s.history[s.history.len() - 2]
+        if old.kind == "text" { if pieces(old.text) is .Some(before) { mark_changes(mut now, before) } }
+    }
+    s.parts = now
+    s.is_json = true
+}
+
+pub fn State.set_series(mut s: State, path: Option<str>) {
+    s.series = path.clone()
+    for p in mut s.history { p.value = reading(p.text, p.kind, path) }
+    for p in mut s.held { p.value = reading(p.text, p.kind, path) }
+}
+
+pub fn State.readings(s: State) -> Vec<Reading> {
+    let out: Vec<Reading> = []
+    for p in s.history { if p.value is .Some(v) { out.push(Reading { at: p.at, v }) } }
+    out
+}
+
+pub fn encoded(x: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, x)
+    out
+}

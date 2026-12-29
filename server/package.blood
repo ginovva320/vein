@@ -1,0 +1,10 @@
+/// The server: one MQTT 5 connection, a memory of every topic, and an event stream for browsers.
+Package {
+    name: "vein"
+    src: "."
+    entry: "vein.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "wire", caps: [] }
+    ]
+}

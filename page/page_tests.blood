@@ -1,0 +1,106 @@
+namespace page
+
+priv fn labels(rows: Vec<Row>) -> str {
+    let out: Vec<str> = []
+    for r in rows {
+        let mark = if r.branch { if r.is_open { "-" } else { "+" } } else { "" }
+        out.push("${r.depth}$mark${r.label}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn rows_of(topics: Vec<str>, filter: str) -> Vec<Row> {
+    let order: Vec<u64> = []
+    for i in 0..topics.len() { order.push(i) }
+    order.sort_by { (a: u64, b: u64) -> Ordering => by_level(topics[a], topics[b]) }
+    layout(topics, order, filter, Folds { open: Set.new<str>(), closed: Set.new<str>() })
+}
+
+test "numbers and sizes are grouped and rounded" {
+    assert grouped(0) == "0"
+    assert grouped(1234567) == "1,234,567"
+    assert size_text(1) == "1 byte"
+    assert size_text(1536) == "1.5 KB"
+    assert number_text(21.5) == "21.5"
+    assert number_text(-1234.00016) == "-1,234.0002"
+    assert number_text(0.05) == "0.05"
+}
+
+test "times follow the reader's zone and show the day once it is old" {
+    // 2026-12-29 20:05:09 UTC, read in Los Angeles.
+    let at: i64 = 1_798_574_709_000
+    assert clock_text(at, Clock { zone: 480, twelve: true }) == "12:05:09 PM"
+    assert when_text(at, at + 1000, Clock { zone: 480, twelve: true }) == "12:05:09 PM"
+    assert when_text(at, at + 90_000_000, Clock { zone: 480, twelve: true }) == "Dec 29, 12:05:09 PM"
+    assert clock_text(at, Clock { zone: 0, twelve: true }) == "8:05:09 PM"
+    assert clock_text(at, Clock { zone: -240, twelve: true }) == "12:05:09 AM"
+    assert clock_text(at, Clock { zone: -300, twelve: true }) == "1:05:09 AM"
+    assert clock_text(at, Clock { zone: 480, twelve: false }) == "12:05:09"
+    assert clock_text(at, Clock { zone: -240, twelve: false }) == "00:05:09"
+    assert day_text(1_709_208_000_000, Clock { zone: 0, twelve: true }) == "Feb 29"
+}
+
+test "a lone number may carry a unit but dates and addresses are not readings" {
+    assert lone_number(" 21.5 ") == .Some(21.5)
+    assert lone_number("48 %") == .Some(48.0)
+    assert lone_number("-3e2") == .Some(-300.0)
+    assert lone_number("12:30") == .None
+    assert lone_number("2024-01-02") == .None
+    assert lone_number("10.0.0.1") == .None
+    assert lone_number("ON") == .None
+}
+
+test "names sort the way people read them" {
+    assert natural("room2", "room10") == .Less
+    assert natural("Attic", "basement") == .Less
+    assert natural("a", "A") != .Equal
+    assert by_level("a/b", "a/b/c") == .Less
+    assert by_level("$$SYS/x", "zoo") == .Greater
+}
+
+test "single children fold into one row and stats stay closed" {
+    let rows = rows_of(["home/attic/temp", "home/attic/hum", "$$SYS/broker/uptime", "$$SYS/broker/load", "zig/a/b"], "")
+    assert labels(rows) == "0-home/attic 1hum 1temp 0zig/a/b 0+$$SYS/broker"
+}
+
+test "a topic that also has children keeps its own row" {
+    let rows = rows_of(["a/b", "a/b/c", "a/bc"], "")
+    assert labels(rows) == "0-a 1-b 2c 1bc"
+    assert rows[1].topic == .Some(0)
+    assert rows[1].count == 2
+}
+
+test "empty levels are named" {
+    assert labels(rows_of(["/x"], "")) == "0(empty level)/x"
+}
+
+test "filters take MQTT patterns or plain text" {
+    assert matches("home/+/temp", "home/attic/temp")
+    assert !matches("home/+/temp", "home/attic/hum")
+    assert matches("home/#", "home/a/b/c")
+    assert matches("home/#", "home")
+    assert !matches("#", "$$SYS/broker")
+    assert matches("ATT", "home/attic/temp")
+}
+
+test "JSON is indented, keeps number spelling and marks changes" {
+    let now = pieces("{\"t\":21.50,\"list\":[1,{\"a\":\"x, \\\"y\\\"\"}],\"e\":{}}") ?? []
+    let text: str = ""
+    for p in now { text.push(p.text) }
+    assert text.contains("\"t\": 21.50,")
+    assert text.ends_with("}")
+    let before = pieces("{\"t\":20,\"list\":[1,{\"a\":\"z\"}]}") ?? []
+    mark_changes(mut now, before)
+    let changed: Vec<str> = []
+    for p in now { if p.changed { changed.push(path_text(p.path)) } }
+    assert std.text.join(changed, ";") == "t;list 1 a"
+    assert reading("{\"list\":[1,{\"a\":7}]}", "text", .Some("list\u{1f}1\u{1f}a")) == .Some(7.0)
+    assert pieces("{oops") is .None
+    assert pieces("21") is .None
+}
+
+test "only real base64 becomes a picture" {
+    let good = "iVBORw0KGgo${std.text.repeat("A", 300)}"
+    assert image_url(good) is .Some(_)
+    assert image_url("$good\"><script>") is .None
+}

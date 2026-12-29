@@ -1,0 +1,335 @@
+/// What happens when the reader or the server does something.
+namespace page
+
+priv const FRAME: u32 = 1
+priv const CLOCK: u32 = 2
+priv const TICK: u32 = 3
+priv const PAINT: u32 = 4
+priv const RETRY: u32 = 5
+priv const SNAPSHOT: u32 = 6
+priv const TRACE: u32 = 7
+priv const PLOT: u32 = 8
+priv const DARK: u32 = 9
+priv const CALM: u32 = 10
+priv const NARROW: u32 = 11
+priv const FONTS: u32 = 12
+priv const UNCOPY: u32 = 13
+priv const CLOCK_KEY: u32 = 14
+priv const THEME_KEY: u32 = 15
+priv const STATS_KEY: u32 = 16
+// Answers about one selection carry its visit number, counted from here.
+priv const HISTORY: u32 = 1_000_000
+priv const WHOLE: u32 = 2_000_000
+priv const VISITS: u32 = 1_000_000
+
+/// Messages carry the start of a long text. The rest is fetched, up to 2 MB.
+priv const WHOLE_MAX: u64 = 2_097_152
+
+pub fn init(mut _s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.clock(CLOCK)
+    cmds.location(0)
+    cmds.subscribe(0, "popstate")
+    cmds.subscribe(0, "keydown")
+    cmds.subscribe(0, "resize")
+    cmds.storage_get(CLOCK_KEY, "vein.clock")
+    cmds.storage_get(THEME_KEY, "vein.theme")
+    cmds.storage_get(STATS_KEY, "vein.stats")
+    cmds.match_media(DARK, "(prefers-color-scheme: dark)")
+    cmds.match_media(CALM, "(prefers-reduced-motion: reduce)")
+    cmds.match_media(NARROW, "(max-width: 800px)")
+    cmds.observe_resize(TRACE, "#trace")
+    cmds.fonts_ready(FONTS)
+    cmds.raf(FRAME)
+    cmds.timeout(TICK, 1000)
+}
+
+pub fn notify(mut s: State, ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Frame(_, f) => {
+            s.frame = f.now_ms
+            cmds.raf(FRAME)
+            if s.epoch == 0.0 || s.frame - s.drawn < (if s.calm { 1000.0 } else { 30.0 }) { return false }
+            s.drawn = s.frame
+            draw_strip(mut s, mut cmds)
+        }
+        .Clock(_, c) => {
+            s.clock.zone = c.tz_offset_min.to_i64()
+            let epoch = c.epoch_ms - s.frame
+            // Only a real change of clock moves the strip: a late answer would make it jitter.
+            if std.f64.abs(epoch - s.epoch) > 100.0 { s.epoch = epoch }
+            s.refresh_rate()
+        }
+        .Timeout(TICK) => { cmds.clock(CLOCK); cmds.timeout(TICK, 1000); false }
+        .Timeout(PAINT) => { s.painting = false; paint(mut s, mut cmds); true }
+        .Timeout(RETRY) => { cmds.fetch_get(SNAPSHOT, "/api/snapshot"); false }
+        .Timeout(UNCOPY) => { s.copied = .None; true }
+        .Port(p) => port(mut s, p, mut cmds)
+        .FetchOk(id, r) => fetched(mut s, id, r, mut cmds)
+        .FetchErr(SNAPSHOT, _) => { cmds.timeout(RETRY, 2000); false }
+        .PopState(url) => { follow(mut s, url, mut cmds); true }
+        .WindowKey(_, k) => window_key(mut s, k, mut cmds)
+        .Resize(TRACE, r) => { s.trace = .Some(r); if s.epoch > 0.0 { let _ = draw_strip(mut s, mut cmds) }; false }
+        .WindowResize(_) => { cmds.measure(PLOT, "#plot"); false }
+        .Measure(PLOT, r) => {
+            s.plot = if r.width > 0.0 { .Some(r) } else { .None }
+            draw_plot(s, mut cmds)
+            false
+        }
+        .Media(DARK, on) => { s.device_dark = on; draw_plot(s, mut cmds); false }
+        .Media(CALM, on) => { s.calm = on; false }
+        .Media(NARROW, on) => { s.narrow = on; false }
+        .Storage(CLOCK_KEY, x) => { s.clock.twelve = x != "24"; true }
+        .Storage(THEME_KEY, x) => { s.theme = Theme.from_name(x); true }
+        .Storage(STATS_KEY, x) => { s.show_stats = x == "shown"; true }
+        .FontsReady(_) => { draw_plot(s, mut cmds); false }
+        _ => false
+    }
+}
+
+/// News from `stream.js`: the event stream and the clipboard.
+priv fn port(mut s: State, p: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match p.event {
+        "open" => { cmds.fetch_get(SNAPSHOT, "/api/snapshot"); false }
+        "messages" => {
+            let list = match (try std.json.decode<Vec<wire.Msg>>(p.data)) { .Ok(l) => l, .Err(_) => return false }
+            if !s.ready { s.waiting.append_move(list); return false }
+            s.take(list)
+            if !s.painting && !s.beaten.is_empty() { s.painting = true; cmds.timeout(PAINT, 60) }
+            false
+        }
+        "link" => match (try std.json.decode<wire.Link>(p.data)) {
+            .Ok(l) => { s.link = l; true }
+            .Err(_) => false
+        }
+        "lost" => {
+            s.ready = false
+            s.link.up = false
+            s.link.detail = "lost contact with Vein, retrying"
+            s.link.since = s.now().to_i64()
+            true
+        }
+        "copied" => { s.copy_failed = p.data != "ok"; cmds.timeout(UNCOPY, 1200); true }
+        _ => false
+    }
+}
+
+priv fn paint(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let mine = false
+    if s.selected_index() is .Some(i) { mine = s.beaten.contains(i) }
+    s.settle_tree()
+    if mine && !s.paused { refresh(mut s, mut cmds) }
+}
+
+/// Redraws the pane for the selected topic's latest message.
+priv fn refresh(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.show_latest()
+    if s.shown is .Some(m) {
+        if m.kind == "text" && m.text.len() < m.size && m.size <= WHOLE_MAX {
+            cmds.fetch_get(WHOLE + s.visit % VISITS, "/api/payload?topic=${encoded(m.topic)}")
+        }
+    }
+    cmds.measure(PLOT, "#plot")
+}
+
+priv fn fetched(mut s: State, id: u32, r: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    let ok = r.status == 200
+    if id == SNAPSHOT {
+        let snap = match (try std.json.decode<wire.Snapshot>(r.body)) {
+            .Ok(x) if ok => x
+            _ => { cmds.timeout(RETRY, 2000); return false }
+        }
+        s.load(snap)
+        load_topic(s, mut cmds)
+        refresh(mut s, mut cmds)
+        return true
+    }
+    let visit = s.visit % VISITS
+    if !ok || id % VISITS != visit { return false }
+    if id >= WHOLE {
+        s.whole = .Some(r.body.clone())
+        s.read_shown()
+        return true
+    }
+    let past = match (try std.json.decode<Vec<wire.Sample>>(r.body)) { .Ok(x) => x, .Err(_) => return false }
+    let known: u64 = if past.is_empty() { 0 } else { past[past.len() - 1].seq }
+    let newer = std.mem.replace(mut s.history, [])
+    for x in past { s.history.push(past_of(s, x.seq, x.at, x.replay, x.text, x.kind, x.size)) }
+    for x in move newer { if x.seq > known { s.history.push(x) } }
+    refresh(mut s, mut cmds)
+    true
+}
+
+priv fn load_topic(s: State, mut cmds: web.Cmds<Msg>) {
+    if s.selected is .Some(topic) {
+        cmds.fetch_get(HISTORY + s.visit % VISITS, "/api/history?topic=${encoded(topic)}")
+    }
+}
+
+/// Opens the topic named after `#` in the address, or the feed.
+priv fn follow(mut s: State, url: str, mut cmds: web.Cmds<Msg>) {
+    let cut = std.text.find(url, "#") ?? url.len()
+    s.base = url[0..cut].clone()
+    let topic: str = ""
+    if cut + 1 < url.len() {
+        // A mangled link opens the feed.
+        std.url.decode_component(url[cut + 1..url.len()], mut topic) catch { _ => { topic = "" } }
+    }
+    open_topic(mut s, if topic.is_empty() { .None } else { .Some(topic) }, mut cmds)
+}
+
+priv fn go(mut s: State, topic: Option<str>, mut cmds: web.Cmds<Msg>) {
+    if topic != s.selected {
+        cmds.push_state(if topic is .Some(t) { "${s.base}#${encoded(t)}" } else { s.base.clone() })
+    }
+    open_topic(mut s, topic.clone(), mut cmds)
+}
+
+priv fn open_topic(mut s: State, move topic: Option<str>, mut cmds: web.Cmds<Msg>) {
+    s.selected = topic
+    s.visit = s.visit + 1
+    s.history = []
+    s.held = []
+    s.series = .None
+    s.raw = false
+    s.copied = .None
+    s.plot = .None
+    s.plot_x = .None
+    s.plot_tip = ""
+    s.show_latest()
+    if s.ready { load_topic(s, mut cmds) }
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Search => { s.filter = ev.value.clone(); s.cursor = .None; s.layout_tree() }
+        .SearchKey => return search_key(mut s, web.KeyEvent.parse(ev.value), mut cmds)
+        .TreeKey => return tree_key(mut s, web.KeyEvent.parse(ev.value), mut cmds)
+        .Row(i) => { s.cursor = .Some(i); act(mut s, i, false, mut cmds) }
+        .Arrow(i) => { s.cursor = .Some(i); act(mut s, i, true, mut cmds) }
+        .OpenTopic(i) => { if i < s.topics.len() { go(mut s, .Some(s.topics[i].last.topic.clone()), mut cmds) } }
+        .OpenFeed => s.feed_open = true
+        .CloseFeed => s.feed_open = false
+        .Back => go(mut s, .None, mut cmds)
+        .Pause => pause(mut s, mut cmds)
+        .Raw => s.raw = !s.raw
+        .Settings => s.settings = !s.settings
+        .SetClock(twelve) => {
+            s.clock.twelve = twelve
+            cmds.storage_set("vein.clock", if twelve { "12" } else { "24" })
+            draw_plot(s, mut cmds)
+        }
+        .SetTheme(t) => {
+            s.theme = t
+            cmds.storage_set("vein.theme", t.name())
+            cmds.set_doc_attr("data-theme", t.name())
+            draw_plot(s, mut cmds)
+        }
+        .SetStats(on) => { s.show_stats = on; cmds.storage_set("vein.stats", if on { "shown" } else { "" }) }
+        .CopyTopic => {
+            s.copied = .Some(.Topic)
+            cmds.port("stream", "copy\n${s.selected ?? ""}")
+            return false
+        }
+        .CopyPayload => {
+            s.copied = .Some(.Payload)
+            cmds.port("stream", "copy\n${s.shown_text()}")
+            return false
+        }
+        .Chart(i) => {
+            if i >= s.parts.len() { return false }
+            let path: str = s.parts[i].path.clone()
+            s.set_series(if s.series == .Some(path.clone()) { .None } else { .Some(path) })
+            s.plot_x = .None
+            s.plot_tip = ""
+            cmds.measure(PLOT, "#plot")
+        }
+        .TraceMove => { let x = web.PointerEvent.parse(ev.value).x; s.hover = .Some(x); s.last_x = x; return false }
+        .TraceLeave => { s.hover = .None; return false }
+        .TraceClick => {
+            if near_beat(s, s.last_x) is .Some(b) { go(mut s, .Some(s.topics[b.topic].last.topic.clone()), mut cmds) }
+            // On a phone the strip opens the feed, which otherwise sits beside the tree.
+            if s.narrow { s.feed_open = true }
+        }
+        .PlotMove => { s.plot_x = .Some(web.PointerEvent.parse(ev.value).x); return hover_plot(mut s, mut cmds) }
+        .PlotLeave => { s.plot_x = .None; s.plot_tip = ""; draw_plot(s, mut cmds) }
+    }
+    true
+}
+
+priv fn pause(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.paused = !s.paused
+    if s.paused { return }
+    let held = std.mem.replace(mut s.held, [])
+    if held.is_empty() { return }
+    s.history.append_move(held)
+    trim_front(mut s.history, HISTORY_KEEP)
+    refresh(mut s, mut cmds)
+}
+
+/// A click on a row opens its topic; on a branch without one, or on the arrow, it folds the branch.
+priv fn act(mut s: State, i: u64, arrow: bool, mut cmds: web.Cmds<Msg>) {
+    if i >= s.rows.len() { return }
+    if !arrow { if s.rows[i].topic is .Some(t) { go(mut s, .Some(s.topics[t].last.topic.clone()), mut cmds); return } }
+    if !s.rows[i].branch { return }
+    let path: str = s.rows[i].path.clone()
+    if s.rows[i].is_open {
+        let _ = s.folds.open.remove(path)
+        let _ = s.folds.closed.insert(path)
+    } else {
+        let _ = s.folds.closed.remove(path)
+        let _ = s.folds.open.insert(path)
+    }
+    s.layout_tree()
+}
+
+priv fn move_cursor(mut s: State, to: u64, mut cmds: web.Cmds<Msg>) {
+    let n = std.num.min(s.rows.len(), ROWS_SHOWN)
+    if n == 0 { return }
+    let i = std.num.min(to, n - 1)
+    s.cursor = .Some(i)
+    cmds.port("stream", "show\nrow-$i")
+}
+
+priv fn tree_key(mut s: State, k: web.KeyEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if k.mods > 1 { return false }
+    let at = s.cursor
+    let i = at ?? 0
+    let known = at.is_some() && i < s.rows.len()
+    let branch = known && s.rows[i].branch
+    let is_open = known && s.rows[i].is_open
+    match k.key {
+        "ArrowDown" => move_cursor(mut s, if known { i + 1 } else { 0 }, mut cmds)
+        "ArrowUp" => move_cursor(mut s, if i > 0 { i - 1 } else { 0 }, mut cmds)
+        "Home" => move_cursor(mut s, 0, mut cmds)
+        "End" => move_cursor(mut s, s.rows.len(), mut cmds)
+        "Enter" => { if known { act(mut s, i, false, mut cmds) } }
+        "ArrowRight" => if branch && !is_open { act(mut s, i, true, mut cmds) } else { move_cursor(mut s, if known { i + 1 } else { 0 }, mut cmds) }
+        "ArrowLeft" => if is_open { act(mut s, i, true, mut cmds) } else if known {
+            let up = i
+            while up > 0 && s.rows[up].depth >= s.rows[i].depth { up = up - 1 }
+            move_cursor(mut s, up, mut cmds)
+        }
+        _ => return false
+    }
+    cmds.prevent_default()
+    true
+}
+
+priv fn search_key(mut s: State, k: web.KeyEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match k.key {
+        "Escape" => { s.filter = ""; s.layout_tree(); cmds.focus_sel_no_scroll("#tree") }
+        "ArrowDown" => { cmds.prevent_default(); cmds.focus_sel_no_scroll("#tree"); move_cursor(mut s, 0, mut cmds) }
+        _ => return false
+    }
+    true
+}
+
+priv fn window_key(mut s: State, k: web.KeyEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if k.in_editable || k.mods > 1 { return false }
+    match k.key {
+        "/" => { cmds.prevent_default(); cmds.focus_sel("#search"); false }
+        "Escape" => { if s.settings { s.settings = false; return true }; if s.selected.is_none() { return false }; go(mut s, .None, mut cmds); true }
+        "p" => { pause(mut s, mut cmds); true }
+        _ => false
+    }
+}

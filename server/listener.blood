@@ -1,0 +1,142 @@
+/// The broker connection: dials, listens, answers, and redials when it drops.
+namespace vein
+
+priv const MAX_PACKET: u64 = 16_777_216
+priv const READ_BYTES: u64 = 65_536
+priv const TICK_NS: u64 = 1_000_000_000
+priv const PING_EVERY_NS: u64 = 15_000_000_000
+/// Two missed pings.
+priv const SILENT_NS: u64 = 40_000_000_000
+/// Retained messages this soon after subscribing are the broker catching us up.
+priv const REPLAY_NS: u64 = 2_000_000_000
+/// Messages per event, so one burst of retained topics does not become one giant frame.
+priv const MAX_BATCH: u64 = 64
+priv const MAX_BACKOFF_S: u64 = 15
+
+pub const FEED: str = "feed"
+
+pub struct Broker {
+    pub host: str,
+    pub port: u16,
+    pub login: vein.mqtt.Login,
+}
+
+/// Why a session ended.
+priv struct Dropped { why: str }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+priv fn announce(up: bool, detail: str) needs { Store, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let link = Store.set_link(up, detail, now_ms())
+    std.sys.Stdio.eprintln(if up { "connected to ${link.broker}" } else { "not connected to ${link.broker}: $detail" })
+    let _ = http.SseHub.publish(FEED, http.SseFrame { event: "link", data: std.json.encode(link) })
+}
+
+priv fn flush(mut batch: Vec<wire.Msg>) needs { http.SseHub } {
+    if batch.is_empty() { return }
+    let _ = http.SseHub.publish(FEED, http.SseFrame { event: "messages", data: std.json.encode(batch) })
+    batch.clear()
+}
+
+/// Listens until the scope is cancelled.
+pub fn listen(broker: Broker)
+    needs { Store, http.SseHub, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let backoff_s: u64 = 1
+    while !std.tasks.scope_cancelled() {
+        let began = std.sys.Clock.now()
+        let why: str = try { session(broker)?; "closed" } catch {
+            Dropped { why } => why,
+            std.sys.IoError { kind, .. } => "network error ($kind)",
+            _ => "cannot resolve ${broker.host}",
+        }
+        if std.tasks.scope_cancelled() { return }
+        announce(false, why)
+        if std.sys.Clock.now() - began > 60_000_000_000 { backoff_s = 1 }
+        std.tasks.sleep(std.time.millis((backoff_s * 1000).to_i64())) ?? ()
+        backoff_s = std.num.min(backoff_s * 2, MAX_BACKOFF_S)
+    }
+}
+
+priv fn dial(broker: Broker) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns } fails { Dropped, std.sys.IoError, std.sys.DnsError }
+{
+    for text in std.sys.Dns.resolve(broker.host)? {
+        if (try std.sys.Ipv4Addr.parse(text)) is .Ok(ip) {
+            return std.sys.Net.connect(std.sys.SocketAddr.v4(ip, broker.port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+        }
+    }
+    fail Dropped { why: "no IPv4 address for ${broker.host}" }
+}
+
+priv fn session(broker: Broker)
+    needs { Store, http.SseHub, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Dropped, std.sys.IoError, std.sys.DnsError }
+{
+    let fd = dial(broker)?
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let batch: Vec<wire.Msg> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    let subscribed: u64 = 0
+
+    vein.mqtt.push_connect(mut tx, broker.login)
+    while !std.tasks.scope_cancelled() {
+        if tx.len() > 0 {
+            std.sys.Net.send(fd, tx.view_of())?
+            tx.clear()
+        }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+        let now = std.sys.Clock.now()
+        if ready > 0 {
+            if std.sys.Net.recv_upto(fd, mut rx, READ_BYTES)? == 0 { fail Dropped { why: "the broker hung up" } }
+            heard = now
+        } else if now - heard > SILENT_NS {
+            fail Dropped { why: "the broker stopped answering" }
+        }
+        if now - pinged > PING_EVERY_NS {
+            vein.mqtt.push_ping(mut tx)
+            pinged = now
+        }
+
+        let used: u64 = 0
+        loop {
+            let (packet, size): (vein.mqtt.Packet, u64) = match move vein.mqtt.decode(rx.view_of()[used..rx.len()], MAX_PACKET) {
+                .Incomplete => break,
+                .Malformed { why } => fail Dropped { why },
+                .Packet { packet, used: n } => (packet, n),
+            }
+            used += size
+            vein.mqtt.push_reply(mut tx, packet)
+            match packet {
+                .ConnAck { code } => {
+                    if code != 0 { fail Dropped { why: vein.mqtt.reason(code) } }
+                    vein.mqtt.push_subscribe(mut tx, 1, ["#", "$$SYS/#"])
+                }
+                .SubAck { code } => {
+                    if code >= 0x80 { std.sys.Stdio.eprintln("the broker refused a subscription (code $code)") }
+                    subscribed = now
+                    announce(true, "")
+                }
+                .Message(m) => {
+                    let replay = m.retain && (subscribed == 0 || now - subscribed < REPLAY_NS)
+                    if Store.record(m, now_ms(), replay) is .Some(msg) { batch.push(msg.clone()) }
+                    if batch.len() >= MAX_BATCH { flush(mut batch) }
+                }
+                .Disconnect { code } => fail Dropped { why: vein.mqtt.reason(code) },
+                _ => {},
+            }
+        }
+        if used > 0 { rx.consume(used) }
+        flush(mut batch)
+    }
+    vein.mqtt.push_disconnect(mut tx)
+    std.sys.Net.send(fd, tx.view_of())?
+}

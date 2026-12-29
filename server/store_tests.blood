@@ -1,0 +1,88 @@
+namespace vein
+
+priv fn sent(topic: str, text: str) -> vein.mqtt.Publish {
+    vein.mqtt.Publish { topic: topic.clone(), payload: std.bytes.of_str(text), qos: 0, retain: true, id: 0 }
+}
+
+test "the latest payload wins and history keeps the order" {
+    provide { Store.Memory("b:1883", 0, 1 << 26) } {
+        let _ = Store.record(sent("a", "1"), 10, true)
+        let .Some(second) = Store.record(sent("a", "2"), 20, false) else { assert false; return }
+        assert second.count == 2 && second.seq == 2
+        let snap = Store.snapshot(30)
+        assert snap.topics.len() == 1 && snap.topics[0].text == "2"
+        let past = Store.history("a")
+        assert past.len() == 2 && past[0].text == "1" && past[0].replay && past[1].text == "2"
+    }
+}
+
+test "retained messages repeated after a reconnect are not news" {
+    provide { Store.Memory("b:1883", 0, 1 << 26) } {
+        let _ = Store.record(sent("a", "on"), 10, true)
+        assert Store.record(sent("a", "on"), 20, true) is .None
+        assert Store.record(sent("a", "off"), 30, true) is .Some(_)
+        assert Store.record(sent("a", "off"), 40, false) is .Some(_)
+    }
+}
+
+test "history stays bounded by count and by bytes" {
+    provide { Store.Memory("b:1883", 0, 1 << 26) } {
+        for i in 0..300u64 { let _ = Store.record(sent("small", "$i"), 0, false) }
+        let small = Store.history("small")
+        assert small.len() == HISTORY_SAMPLES && small[0].text == "100"
+        let long = std.text.repeat("x", 5000)
+        for _ in 0..100u64 { let _ = Store.record(sent("large", long), 0, false) }
+        assert Store.history("large").len() == HISTORY_BYTES / SAMPLE_BYTES
+    }
+}
+
+test "previews never split a character and the payload stays whole" {
+    provide { Store.Memory("b:1883", 0, 1 << 26) } {
+        let text = "a${std.text.repeat("é", 3000)}"
+        let .Some(m) = Store.record(sent("t", text), 0, false) else { assert false; return }
+        assert m.text.len() == 4095 && m.size == 6001
+        let .Some(whole) = Store.payload("t") else { assert false; return }
+        assert whole.len() == 6001
+        assert Store.payload("missing") is .None
+    }
+}
+
+test "a quiet topic keeps its last sample when a busy one fills the budget" {
+    provide { Store.Memory("b:1883", 0, 50_000) } {
+        let _ = Store.record(sent("quiet", "still here"), 0, false)
+        for i in 0..5000u64 { let _ = Store.record(sent("busy", "$i"), 0, false) }
+        assert Store.history("quiet").len() == 1 && Store.history("busy").len() == HISTORY_SAMPLES
+    }
+}
+
+test "payloads over the budget are dropped, biggest first, and the preview stays" {
+    provide { Store.Memory("b:1883", 0, 100_000) } {
+        let _ = Store.record(sent("big", std.text.repeat("b", 70_000)), 0, false)
+        let _ = Store.record(sent("small", std.text.repeat("s", 9000)), 0, false)
+        let _ = Store.record(sent("new", std.text.repeat("n", 60_000)), 0, false)
+        assert Store.payload("big") is .None
+        assert Store.payload("small") is .Some(_)
+        assert Store.payload("new") is .Some(_)
+        assert Store.snapshot(0).topics[0].text.len() == PREVIEW_BYTES
+        assert Store.record(sent("big", std.text.repeat("b", 70_000)), 0, true) is .Some(_)
+        assert Store.payload("big") is .Some(_)
+    }
+}
+
+test "payload types" {
+    assert kind_of(b"{}") == "text"
+    assert kind_of(b"") == "text"
+    assert kind_of(b"\xff\xd8\xff\xe0") == "image/jpeg"
+    assert kind_of(b"\x01\x00\x02") == "binary"
+    assert kind_of(b"\xc3\x28") == "binary"
+}
+
+test "previews shrink when there are many topics" {
+    provide { Store.Memory("b:1883", 0, 1_000_000) } {
+        let long = std.text.repeat("x", 5000)
+        for i in 0..500u64 { let _ = Store.record(sent("t$i", long), 0, false) }
+        let snap = Store.snapshot(0)
+        assert snap.topics.len() == 500 && snap.topics[0].text.len() == 1_000_000 / 4 / 501
+        assert snap.topics[0].size == 5000
+    }
+}

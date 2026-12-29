@@ -1,0 +1,53 @@
+/// Messages the server streams and the page reads.
+namespace wire
+
+/// One message as the browser sees it. Field names are short because these are streamed.
+@derive(std.Json)
+pub struct Msg {
+    /// Position in the stream: a browser drops anything its snapshot already covers.
+    pub seq: u64,
+    pub topic: str,
+    /// Payload text, cut to a preview. Empty when `kind` is not `text`.
+    pub text: str,
+    /// Payload size in bytes.
+    pub size: u64,
+    /// `text`, `binary`, or an image type such as `image/jpeg`.
+    pub kind: str,
+    pub qos: u8,
+    pub retain: bool,
+    /// Sent by the broker because Vein had just subscribed: published some time before `at`.
+    pub replay: bool,
+    /// Messages seen on this topic since Vein started.
+    pub count: u64,
+    /// Unix milliseconds when Vein received it.
+    pub at: i64,
+}
+
+@derive(std.Json)
+pub struct Sample {
+    pub seq: u64,
+    pub text: str,
+    pub size: u64,
+    pub kind: str,
+    pub replay: bool,
+    pub at: i64,
+}
+
+@derive(std.Json)
+pub struct Link {
+    pub up: bool,
+    pub broker: str,
+    /// Why the broker is unreachable, empty while connected.
+    pub detail: str,
+    /// Unix milliseconds of the last change.
+    pub since: i64,
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub seq: u64,
+    pub started: i64,
+    pub now: i64,
+    pub link: Link,
+    pub topics: Vec<Msg>,
+}

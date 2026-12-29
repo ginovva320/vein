@@ -1,0 +1,110 @@
+/// A JSON payload as styled pieces of text, with every value findable by its path.
+namespace page
+
+@derive(Copy, Eq, Show)
+pub enum Piece.Kind { Plain, Key, Str, Num, Lit }
+
+pub struct Piece {
+    pub text: str,
+    pub kind: Piece.Kind,
+    /// Keys and positions from the root, joined by the unit separator. Empty for plain text.
+    pub path: str = "",
+    pub changed: bool = false,
+}
+
+priv const SEP: str = "\u{1f}"
+
+/// The pieces of `text` indented for reading, or nothing when it is not a JSON object or list.
+/// Numbers and strings keep the spelling they were sent with.
+pub fn pieces(text: str) -> Option<Vec<Piece>> {
+    let head = std.text.trim_start_view(text)
+    if head.is_empty() || (head.byte(0) != '{' && head.byte(0) != '[') { return .None }
+    let s = match (try std.json.format_pretty(text)) { .Ok(p) => p, .Err(_) => return .None }
+    let out: Vec<Piece> = []
+    // One frame per open container: its path, whether it is a list, and the next position.
+    let paths: Vec<str> = []
+    let lists: Vec<bool> = []
+    let nexts: Vec<u64> = []
+    let key: str = ""
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '{' || c == '[' {
+            paths.push(child(paths, lists, nexts, key))
+            lists.push(c == '[')
+            nexts.push(0)
+            i = i + 1
+            continue
+        }
+        if c == '}' || c == ']' {
+            let _ = paths.pop() ?? ""
+            let _ = lists.pop() ?? false
+            let _ = nexts.pop() ?? 0
+            i = i + 1
+            continue
+        }
+        if c == ',' {
+            let top = nexts.len() - 1
+            nexts[top] = nexts[top] + 1
+            i = i + 1
+            continue
+        }
+        if c == ' ' || c == '\n' || c == ':' || c == '\r' || c == '\t' { i = i + 1; continue }
+        // A scalar or a key.
+        let j = i + 1
+        if c == '"' {
+            while s.byte(j) != '"' { j = if s.byte(j) == '\\' { j + 2 } else { j + 1 } }
+            j = j + 1
+        } else {
+            while j < s.len() && !ends_scalar(s.byte(j)) { j = j + 1 }
+        }
+        if i > plain { out.push(Piece { text: s[plain..i].clone(), kind: .Plain }) }
+        let word: str = s[i..j].clone()
+        if c == '"' && j < s.len() && s.byte(j) == ':' {
+            key = s[i + 1..j - 1].clone()
+            out.push(Piece { text: word, kind: .Key })
+        } else {
+            let kind: Piece.Kind = if c == '"' { .Str } else if c == '-' || std.text.is_ascii_digit(c) { .Num } else { .Lit }
+            out.push(Piece { text: word, kind, path: child(paths, lists, nexts, key) })
+        }
+        i = j
+        plain = j
+    }
+    if plain < s.len() { out.push(Piece { text: s[plain..s.len()].clone(), kind: .Plain }) }
+    .Some(out)
+}
+
+priv fn ends_scalar(c: u8) -> bool { c == ',' || c == ' ' || c == '\n' || c == '}' || c == ']' || c == '\r' || c == '\t' }
+
+/// The path of the value that comes next.
+priv fn child(paths: Vec<str>, lists: Vec<bool>, nexts: Vec<u64>, key: str) -> str {
+    if paths.is_empty() { return "" }
+    let top = paths.len() - 1
+    let name: str = if lists[top] { "${nexts[top]}" } else { key.clone() }
+    if paths.len() == 1 { name } else { "${paths[top]}$SEP$name" }
+}
+
+/// Marks each value in `now` that `before` also had, but with other text.
+pub fn mark_changes(mut now: Vec<Piece>, before: Vec<Piece>) {
+    let old: Map<str, u64> = Map.new()
+    for i in 0..before.len() { if !before[i].path.is_empty() { old.insert(before[i].path.clone(), i) } }
+    for p in mut now {
+        if p.path.is_empty() { continue }
+        if old.get_view(p.path) is .Some(i) { p.changed = before[i].text != p.text }
+    }
+}
+
+/// The number at `path` of a JSON payload, or the payload itself as a number when there is no path.
+pub fn reading(text: str, kind: str, path: Option<str>) -> Option<f64> {
+    if kind != "text" { return .None }
+    let .Some(want) = path else { return lone_number(text) }
+    let .Some(all) = pieces(text) else { return .None }
+    for p in all {
+        if p.kind == .Num && p.path == want { return .Some(std.num.parse_f64(p.text) ?? 0.0) }
+    }
+    .None
+}
+
+/// A path as people read it.
+pub fn path_text(path: str) -> str { path.replace(SEP, " ") }

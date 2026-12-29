@@ -1,0 +1,141 @@
+/// How values read on the page: numbers, sizes, times and one-line summaries.
+namespace page
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: u64) -> str {
+    let digits: str = "$n"
+    let out = std.text.Builder.new()
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push_str(",") }
+        out.push_byte(digits.byte(i))
+    }
+    out.finish()
+}
+
+pub fn counted(n: u64, one: str) -> str {
+    let s = if n == 1 { "" } else { "s" }
+    "${grouped(n)} $one$s"
+}
+
+priv fn tenths(n: u64, unit: u64) -> str {
+    let t = (n * 10 + unit / 2) / unit
+    "${t / 10}.${t % 10}"
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { counted(n, "byte") }
+    else if n < 1_048_576 { "${tenths(n, 1024)} KB" }
+    else { "${tenths(n, 1_048_576)} MB" }
+}
+
+/// At most four decimals, digits grouped.
+pub fn number_text(v: f64) -> str {
+    let a = std.f64.abs(v)
+    if a >= 100_000_000_000.0 { return "$v" }
+    let scaled = std.f64.floor(a * 10_000.0 + 0.5).to_u64()
+    let whole = grouped(scaled / 10_000)
+    let rest = scaled % 10_000
+    let sign = if v < 0.0 && scaled > 0 { "-" } else { "" }
+    if rest == 0 { return "$sign$whole" }
+    let places: u64 = 4
+    while rest % 10 == 0 { rest = rest / 10; places = places - 1 }
+    let digits: str = "$rest"
+    "$sign$whole.${std.text.repeat("0", places - digits.len())}$digits"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// How the reader's times are written: minutes behind UTC as browsers report it, and `1:21 PM` or `13:21`.
+@derive(Copy)
+pub struct Clock { pub zone: i64, pub twelve: bool }
+
+/// `at` in Unix milliseconds.
+pub fn clock_text(at: i64, clock: Clock) -> str {
+    let s = floor_mod(floor_div(at, 1000) - clock.zone * 60, 86_400)
+    let hour = s / 3600
+    if !clock.twelve { return "${two(hour)}:${two(s / 60 % 60)}:${two(s % 60)}" }
+    let half = if hour < 12 { "AM" } else { "PM" }
+    "${(hour + 11) % 12 + 1}:${two(s / 60 % 60)}:${two(s % 60)} $half"
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Gregorian month and day by the usual days-to-civil arithmetic on 400-year eras.
+pub fn day_text(at: i64, clock: Clock) -> str {
+    let z = floor_div(floor_div(at, 1000) - clock.zone * 60, 86_400) + 719_468
+    let doe = floor_mod(z, 146_097)
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 2 } else { mp - 10 }
+    "${MONTHS[month.to_u64()]} $day"
+}
+
+/// The time, with the day in front once it is no longer obvious.
+pub fn when_text(at: i64, now: i64, clock: Clock) -> str {
+    let time = clock_text(at, clock)
+    if now - at > 72_000_000 { "${day_text(at, clock)}, $time" } else { time }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { -((-a + b - 1) / b) } }
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }
+
+/// The first `most` bytes, never half a character.
+pub fn clipped(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { s[0..s.floor_char_boundary(most)].clone() }
+}
+
+/// One line for a payload.
+pub fn summary(text: str, kind: str, size: u64, most: u64) -> str {
+    if size == 0 { return "(empty)" }
+    if kind == "text" { return clipped(text, most) }
+    let what = if kind.starts_with("image/") { "${std.text.upper(kind[6..kind.len()])} image" } else { "Binary" }
+    "$what, ${size_text(size)}"
+}
+
+pub fn is_stats(topic: str) -> bool { topic.starts_with("$$SYS/") }
+
+/// A payload that is one number, with an optional short unit: `21.5`, `48 %`.
+pub fn lone_number(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s.is_empty() || s.len() > 48 { return .None }
+    let i: u64 = if s.byte(0) == '-' { 1 } else { 0 }
+    let start = i
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i = i + 1 }
+    if i == start { return .None }
+    if i + 1 < s.len() && s.byte(i) == '.' && std.text.is_ascii_digit(s.byte(i + 1)) {
+        i = i + 1
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i = i + 1 }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        if j < s.len() && (s.byte(j) == '-' || s.byte(j) == '+') { j = j + 1 }
+        let digits = j
+        while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j = j + 1 }
+        if j > digits { i = j }
+    }
+    let unit = s[i..s.len()].trim()
+    if !unit.is_empty() {
+        let c = unit.byte(0)
+        // `2024-01-02`, `12:30` and `10.0.0.1` start like numbers but are not readings.
+        if c == ':' || c == '.' || c == '/' || c == '-' || std.text.is_ascii_digit(c) { return .None }
+        if unit.len() > 14 || unit.contains(" ") || unit.contains("\n") { return .None }
+    }
+    match (try std.num.parse_f64(s[0..i])) {
+        .Ok(v) => if std.f64.is_finite(v) { .Some(v) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// A JPEG or PNG sent as base64 text, as a data URL. Only base64 characters get through.
+pub fn image_url(text: str) -> Option<str> {
+    let s = text.trim()
+    if s.len() <= 200 { return .None }
+    let kind = if s.starts_with("/9j/") { "jpeg" } else if s.starts_with("iVBORw0KGgo") { "png" } else { return .None }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=') { return .None }
+    }
+    .Some("data:image/$kind;base64,$s")
+}

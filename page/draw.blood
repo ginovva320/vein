@@ -1,0 +1,426 @@
+/// The page itself. Rows and list items are memoized: only what changed is built again.
+namespace page
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.header { v =>
+        v.class("strip")
+        v.key("strip")
+        v.canvas { v =>
+            v.id("trace")
+            v.aria_hidden()
+            v.on_pointer_move(.TraceMove)
+            v.on_pointer_down(.TraceMove)
+            v.on_pointer_leave(.TraceLeave)
+            v.on_click(.TraceClick)
+        }
+        v.div { v =>
+            v.class("strip-text")
+            v.h1 { v => v.text("Vein") }
+            v.p { v =>
+                v.role("status")
+                if !s.link.up { v.class("down") }
+                if s.link.up {
+                    v.text("Listening to ${s.link.broker}")
+                    v.span { v => v.class("only-wide"); v.text(" since ${s.when(s.link.since)}") }
+                } else {
+                    v.text(if s.link.detail.is_empty() { "Connecting" } else { "No signal: ${s.link.detail}" })
+                }
+            }
+        }
+        v.dl { v =>
+            v.class("readout")
+            v.div { v => v.dt { v => v.text("Messages a minute") }; v.dd { v => v.text(grouped(s.rate)) } }
+            v.div { v => v.dt { v => v.text("Topics") }; v.dd { v => v.text(grouped(s.live)) } }
+        }
+        v.div { v => v.class("strip-tip"); v.id("strip-tip"); v.hidden(s.tip.is_empty()); v.text(s.tip) }
+        v.span { v => v.id("stream"); v.hidden(true); v.hook_src("stream", "/stream.js") }
+    }
+    v.main_el { v =>
+        v.key("main")
+        if s.selected.is_some() || s.feed_open { v.class("open") }
+        v.section { v =>
+            v.class("topics")
+            v.key("topics")
+            v.aria_label("Topics")
+            draw_search(s, mut v)
+            if s.settings { draw_settings(s, mut v) }
+            draw_tree(s, mut v)
+        }
+        // A pane of its own for each topic, so each starts at the top.
+        v.section { v =>
+            v.class("pane")
+            v.key("pane ${s.selected ?? ""}")
+            v.aria_label("Messages")
+            if s.selected is .Some(topic) { draw_topic(s, topic, mut v) } else { draw_feed(s, mut v) }
+        }
+    }
+}
+
+priv fn draw_search(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("search")
+        v.input { v =>
+            v.id("search")
+            v.type_attr("search")
+            v.placeholder("Filter, or home/+/temp")
+            v.aria_label("Filter topics")
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "false")
+            v.value_prop(s.filter)
+            v.on_input(.Search)
+            v.on_keydown(.SearchKey)
+        }
+        v.kbd { v => v.text("/") }
+        v.button { v =>
+            v.class("btn gear")
+            v.type_attr("button")
+            v.aria_label("Settings")
+            v.title_attr("Settings")
+            v.aria("expanded", if s.settings { "true" } else { "false" })
+            v.on_click(.Settings)
+            v.svg("0 0 16 16") { v =>
+                v.svg_path_with("M1.5 4.5h7M13 4.5h1.5M1.5 11.5H3M7.5 11.5h7M13 4.5a2.2 2.2 0 1 1-4.4 0 2.2 2.2 0 0 1 4.4 0M7.4 11.5a2.2 2.2 0 1 1-4.4 0 2.2 2.2 0 0 1 4.4 0") { v =>
+                    v.attr("fill", "none")
+                    v.attr("stroke", "currentColor")
+                    v.attr("stroke-width", "1.5")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("settings")
+        v.key("settings")
+        v.role("group")
+        v.aria_label("Settings")
+        draw_setting("Time", mut v) { v =>
+            draw_button("12-hour", .SetClock(true), .Some(s.clock.twelve), mut v)
+            draw_button("24-hour", .SetClock(false), .Some(!s.clock.twelve), mut v)
+        }
+        draw_setting("Theme", mut v) { v =>
+            draw_button("System", .SetTheme(.System), .Some(s.theme == .System), mut v)
+            draw_button("Light", .SetTheme(.Light), .Some(s.theme == .Light), mut v)
+            draw_button("Dark", .SetTheme(.Dark), .Some(s.theme == .Dark), mut v)
+        }
+        draw_setting("Broker stats in the feed", mut v) { v =>
+            draw_button("Hide", .SetStats(false), .Some(!s.show_stats), mut v)
+            draw_button("Show", .SetStats(true), .Some(s.show_stats), mut v)
+        }
+        v.p { v => v.text("Saved in this browser. The broker's address and login are set on the server.") }
+    }
+}
+
+priv fn draw_setting(name: str, mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.div { v =>
+        v.class("setting")
+        v.role("group")
+        v.aria_label(name)
+        v.span { v => v.text(name) }
+        v.div { v => v.class("choice"); body(mut v) }
+    }
+}
+
+/// Changes whenever times would read differently.
+priv fn clock_rev(s: State) -> u64 { (s.clock.zone + 1440).to_u64() * 2 + flag(s.clock.twelve) }
+
+/// Folds `x` into a revision or key. Any mixing will do; the result is never the reserved zero.
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 { ((h ^ x) * 0x9E37_79B9_7F4A_7C15u64) ^ (h >> 29) | 1u64 }
+priv fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+priv fn hash(s: str) -> u64 {
+    let h = std.hash.Fnv64.new()
+    h.update(std.bytes.of_str(s).view_of())
+    h.finish()
+}
+
+priv fn draw_tree(s: State, mut v: web.View<Msg>) {
+    let chosen = s.selected_index()
+    v.div { v =>
+        v.class("tree")
+        v.id("tree")
+        v.role("tree")
+        v.aria_label("Topic tree")
+        v.tabindex("0")
+        if s.cursor is .Some(c) { v.aria("activedescendant", "row-$c") }
+        v.on_keydown(.TreeKey)
+        for i in 0..std.num.min(s.rows.len(), ROWS_SHOWN) {
+            let r = s.rows[i]
+            let active = r.topic.is_some() && r.topic == chosen
+            let cursor = s.cursor == .Some(i)
+            let seq: u64 = if r.topic is .Some(t) { s.topics[t].last.seq } else { 0 }
+            let rev = mix(mix(mix(mix(i, r.beats), r.count * 8 + flag(active) * 4 + flag(cursor) * 2 + flag(r.is_open)), seq), r.depth)
+            v.memo(hash(r.path), mix(rev, hash(r.label))) { v => draw_row(s, r, i, active, cursor, mut v) }
+        }
+        if s.rows.len() > ROWS_SHOWN {
+            v.p { v => v.class("note"); v.text("Showing the first $ROWS_SHOWN rows of ${grouped(s.rows.len())}. Filter to narrow it down.") }
+        }
+        if s.rows.is_empty() {
+            v.p { v =>
+                v.class("note")
+                v.text(if !s.filter.trim().is_empty() { "No topic matches this filter." }
+                    else if s.ready { "The broker has not sent any topics yet." } else { "Waiting for the broker." })
+            }
+        }
+    }
+}
+
+priv fn draw_row(s: State, r: Row, i: u64, active: bool, cursor: bool, mut v: web.View<Msg>) {
+    v.div { v =>
+        // Two names for one animation: switching between them starts it again.
+        let beat = if r.beats == 0 { "" } else if r.beats % 2 == 1 { " beat-a" } else { " beat-b" }
+        v.class("row d${std.num.min(r.depth, 11)}$beat${if active { " active" } else { "" }}${if cursor { " cursor" } else { "" }}")
+        v.id("row-$i")
+        v.role("treeitem")
+        v.aria("level", "${r.depth + 1}")
+        v.aria("selected", if active { "true" } else { "false" })
+        v.on_click(.Row(i))
+        if r.branch {
+            v.aria("expanded", if r.is_open { "true" } else { "false" })
+            v.svg("0 0 16 16") { v =>
+                v.class("arrow")
+                v.on_click(.Arrow(i))
+                v.svg_path_with("M6 4l4 4-4 4") { v =>
+                    v.attr("fill", "none")
+                    v.attr("stroke", "currentColor")
+                    v.attr("stroke-width", "1.6")
+                }
+            }
+        } else {
+            v.span { _v => }
+        }
+        v.span { v =>
+            v.title_attr(r.path)
+            // Long siblings usually differ at the end, so the ellipsis goes in the middle.
+            if r.label.len() > 38 {
+                let cut = r.label.floor_char_boundary(r.label.len() - 28)
+                v.class("name long")
+                v.span { v => v.class("head"); draw_levels(r.label[0..cut].clone(), mut v) }
+                v.span { v => v.class("tail"); draw_levels(r.label[cut..r.label.len()].clone(), mut v) }
+            } else {
+                v.class("name")
+                draw_levels(r.label, mut v)
+            }
+        }
+        v.span { v =>
+            v.class("val")
+            if r.topic is .Some(t) {
+                let m = s.topics[t].last
+                v.text(summary(m.text, m.kind, m.size, 120))
+            } else if r.branch {
+                v.text(counted(r.count, "topic"))
+            }
+        }
+    }
+}
+
+priv fn draw_levels(levels: str, mut v: web.View<Msg>) {
+    let first = true
+    for part in levels.split("/") {
+        if !first { v.span { v => v.class("sep"); v.text("/") } }
+        first = false
+        if !part.is_empty() { v.text(part) }
+    }
+}
+
+priv fn draw_button(label: str, msg: Msg, pressed: Option<bool>, mut v: web.View<Msg>) {
+    v.button { v =>
+        v.class("btn")
+        v.type_attr("button")
+        if pressed is .Some(on) { v.aria("pressed", if on { "true" } else { "false" }) }
+        v.on_click(msg)
+        v.text(label)
+    }
+}
+
+priv fn draw_pause(s: State, mut v: web.View<Msg>) {
+    draw_button(if s.paused { "Resume" } else { "Pause" }, .Pause, .Some(s.paused), mut v)
+}
+
+priv fn draw_quiet(title: str, body: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("quiet")
+        v.h3 { v => v.text(title) }
+        v.p { v => v.text(body) }
+    }
+}
+
+priv fn draw_feed(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("bar")
+        v.button { v => v.class("btn only-narrow"); v.type_attr("button"); v.on_click(.CloseFeed); v.text("Topics") }
+        v.h2 { v => v.text("Latest messages") }
+        draw_pause(s, mut v)
+    }
+    let shown: Vec<u64> = []
+    let i = s.feed.len()
+    while i > 0 && shown.len() < FEED_SHOWN {
+        i = i - 1
+        if s.show_stats || !s.topics[s.feed[i].topic].stats { shown.push(i) }
+    }
+    if shown.is_empty() {
+        if s.ready { draw_quiet("Nothing yet", "Vein is listening. The first message published to any topic shows up here.", mut v) }
+        else { draw_quiet("Waiting for a pulse", "Connecting to the broker.", mut v) }
+        return
+    }
+    v.ol { v =>
+        v.class("feed")
+        for i in shown {
+            let m = s.feed[i]
+            v.memo(mix(1, m.seq), mix(m.topic, clock_rev(s))) { v =>
+                v.li { v =>
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.on_click(.OpenTopic(m.topic))
+                        v.time_el { v => v.text(if m.replay { "retained" } else { clock_text(m.at, s.clock) }) }
+                        v.span { v => v.class("where"); v.text(s.topics[m.topic].last.topic) }
+                        v.span { v => v.class("what"); v.text(m.text) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn copy_label(s: State, which: Copied, idle: str) -> str {
+    if s.copied != .Some(which) { idle.clone() } else if s.copy_failed { "Copy failed" } else { "Copied" }
+}
+
+priv fn draw_topic(s: State, topic: str, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("bar")
+        draw_button("Back", .Back, .None, mut v)
+        v.h2 { _v => }
+        if s.shown is .Some(m) {
+            if s.is_json { draw_button("Raw", .Raw, .Some(s.raw), mut v) }
+            draw_button(copy_label(s, .Topic, "Copy topic"), .CopyTopic, .None, mut v)
+            if m.kind == "text" {
+                draw_button(copy_label(s, .Payload, "Copy payload"), .CopyPayload, .None, mut v)
+            } else {
+                v.a("/api/payload?topic=${encoded(m.topic)}") { v =>
+                    v.class("btn")
+                    let parts = m.topic.split("/")
+                    v.attr("download", parts[parts.len() - 1])
+                    v.text("Download")
+                }
+            }
+            draw_pause(s, mut v)
+        }
+    }
+    let .Some(m) = s.shown else {
+        draw_quiet(if s.ready { "No message on this topic" } else { "Waiting for the broker" }, topic, mut v)
+        return
+    }
+    let cut = match (try std.text.rfind(topic, "/")) { .Ok(i) => i + 1, .Err(_) => 0 }
+    v.div { v =>
+        v.class("title")
+        if cut > 0 { v.text(topic[0..cut].clone()) }
+        v.el("b") { v => v.text(topic[cut..topic.len()].clone()) }
+    }
+    v.p { v =>
+        v.class("facts")
+        let heard = if m.replay { "Retained from before" } else { "Received" }
+        let kept = if m.retain && !m.replay { ", retained" } else { "" }
+        let seen: str = if m.count == 1 { "seen once" } else { "seen ${grouped(m.count)} times" }
+        v.text("$heard ${s.when(m.at)}, ${size_text(m.size)}, QoS ${m.qos}$kept, $seen")
+    }
+    draw_payload(s, m, mut v)
+    draw_chart(s, mut v)
+    v.div { v =>
+        v.class("sect")
+        v.h3 { v => v.text("History") }
+        v.p { v => v.text("Kept while Vein runs") }
+    }
+    v.ol { v =>
+        v.class("past")
+        let i = s.history.len()
+        while i > 0 {
+            i = i - 1
+            let p = s.history[i]
+            v.memo(mix(2, p.seq), mix(1, clock_rev(s))) { v =>
+                v.li { v =>
+                    v.time_el { v => v.text(if p.replay { "retained" } else { s.when(p.at) }) }
+                    v.span { v => v.class("what"); v.text(summary(p.text, p.kind, p.size, 600)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_payload(s: State, m: wire.Msg, mut v: web.View<Msg>) {
+    if m.size == 0 {
+        v.p { v => v.class("big long"); v.text("Empty payload") }
+        v.p { v => v.class("facts"); v.text("An empty retained message clears the topic on the broker.") }
+        return
+    }
+    if s.image is .Some(url) {
+        // blood-web refuses `data:` addresses in attributes; this one was built from base64 only.
+        let html = std.bytes.Bytes.new()
+        html.push_str("<img class=\"picture\" src=\"")
+        web.push_escaped(mut html, url)
+        html.push_str("\" alt=\"Image published to ")
+        web.push_escaped(mut html, m.topic)
+        html.push_str("\">")
+        v.memo(3, mix(m.seq, url.len())) { v =>
+            v.div { v => v.raw_html(web.SafeHtml.raw_trusted(std.text.from_utf8_lossy(html.view_of()))) }
+        }
+        return
+    }
+    if m.kind != "text" {
+        v.p { v => v.class("big long"); v.text("Binary payload, ${size_text(m.size)}") }
+        return
+    }
+    if s.is_json && !s.raw {
+        v.pre { v =>
+            v.class("payload")
+            for i in 0..s.parts.len() { draw_piece(s, s.parts[i], i, mut v) }
+        }
+        return
+    }
+    let text = s.shown_text()
+    if !s.is_json && text.len() <= 160 && !text.contains("\n") {
+        v.p { v => v.class(if text.len() > 26 { "big long" } else { "big" }); v.text(text) }
+    } else {
+        v.pre { v => v.class("payload"); v.text(text) }
+    }
+}
+
+priv fn draw_piece(s: State, p: Piece, i: u64, mut v: web.View<Msg>) {
+    let mark = if p.changed { " changed" } else { "" }
+    match p.kind {
+        .Plain => v.text(p.text)
+        .Key => v.span { v => v.class("key"); v.text(p.text) }
+        .Str => v.span { v => v.class("str$mark"); v.text(p.text) }
+        .Lit => v.span { v => v.class("lit$mark"); v.text(p.text) }
+        .Num => v.button { v =>
+            v.class("num$mark")
+            v.type_attr("button")
+            v.title_attr("Chart this value")
+            v.aria("pressed", if s.series == .Some(p.path.clone()) { "true" } else { "false" })
+            v.on_click(.Chart(i))
+            v.text(p.text)
+        }
+    }
+}
+
+priv fn draw_chart(s: State, mut v: web.View<Msg>) {
+    let n: u64 = 0
+    for p in s.history { if p.value.is_some() { n = n + 1 } }
+    if n < 2 { return }
+    v.div { v =>
+        v.class("sect")
+        v.key("plot-head")
+        v.h3 { v => v.text(if s.series is .Some(path) { path_text(path) } else { "Value over time" }) }
+        v.p { v => v.text(counted(n, "reading")) }
+    }
+    v.div { v =>
+        v.class("plot")
+        v.id("plot")
+        v.key("plot")
+        v.on_pointer_move(.PlotMove)
+        v.on_pointer_leave(.PlotLeave)
+        v.canvas { v => v.id("plot-line") }
+        v.div { v => v.class("strip-tip"); v.id("plot-tip"); v.hidden(s.plot_tip.is_empty()); v.text(s.plot_tip) }
+    }
+}

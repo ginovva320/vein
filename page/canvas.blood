@@ -1,0 +1,278 @@
+/// The two canvases. The strip is ECG paper scrolling left under a pen near the right edge, one beat
+/// per quarter second that had messages; broker statistics are the small beats.
+namespace page
+
+priv const SPAN: f64 = 60_000.0
+priv const CELL: f64 = 6.0
+priv const PEN: f64 = 28.0
+priv const FONT: str = "10.5px \"Martian Mono\", monospace"
+
+/// The stylesheet's colours again: a canvas cannot read custom properties.
+priv struct Ink { paper: str, fine: str, bold: str, ink: str, muted: str, blood: str }
+
+priv fn ink_of(dark: bool) -> Ink {
+    if dark {
+        Ink { paper: "#1a0c10", fine: "#2b141a", bold: "#46202a", ink: "#f8e9e5", muted: "#c09aa1", blood: "#ff6b72" }
+    } else {
+        Ink { paper: "#fdf1ee", fine: "#f7d5d0", bold: "#efb0ab", ink: "#23141a", muted: "#78535c", blood: "#b3122a" }
+    }
+}
+
+priv fn beat_at(b: Beat) -> f64 { b.slot.to_f64() * 250.0 }
+priv fn strip_x(at: f64, now: f64, w: f64) -> f64 { w - PEN - (now - at) * (w - PEN) / SPAN }
+priv fn modulo(a: f64, b: f64) -> f64 { a - std.f64.floor(a / b) * b }
+
+/// The beat under the pointer, within a fingertip.
+pub fn near_beat(s: State, px: f64) -> Option<Beat> {
+    let .Some(size) = s.trace else { return .None }
+    let now = s.now()
+    let best: Option<Beat> = .None
+    let gap = 14.0
+    for b in s.beats {
+        let d = std.f64.abs(strip_x(beat_at(b), now, size.width) - px)
+        if d < gap { gap = d; best = .Some(b) }
+    }
+    best
+}
+
+priv fn move_to(mut c: web.Canvas2d, x: f64, y: f64) { c.move_to(x.to_f32(), y.to_f32()) }
+priv fn line_to(mut c: web.Canvas2d, x: f64, y: f64) { c.line_to(x.to_f32(), y.to_f32()) }
+priv fn dot(mut c: web.Canvas2d, x: f64, y: f64, r: f32, color: str) {
+    c.begin_path()
+    c.arc(x.to_f32(), y.to_f32(), r, 0.0, 6.2832, false)
+    c.fill_style(color)
+    c.fill()
+}
+
+/// Draws one frame of the strip; answers whether the words under the pointer changed.
+pub fn draw_strip(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let .Some(size) = s.trace else { return false }
+    let w = size.width
+    let h = size.height
+    if w <= PEN || h <= 0.0 { return false }
+    let now = s.now()
+    let old: u64 = 0
+    while old < s.beats.len() && now - beat_at(s.beats[old]) > SPAN * 1.1 { old = old + 1 }
+    if old > 0 { s.beats.drop_front(old) }
+
+    let ink = ink_of(s.dark())
+    let base = std.f64.floor(h * 0.72 + 0.5)
+    let pen = w - PEN
+    let c = web.Canvas2d.new()
+    c.size(w.to_f32(), h.to_f32(), size.dpr.to_f32())
+    c.fill_style(ink.paper)
+    c.fill_rect(0.0, 0.0, w.to_f32(), h.to_f32())
+    paper(mut c, ink, now, w, h, base)
+
+    c.font(FONT)
+    c.fill_style(ink.muted)
+    c.text_align(1)
+    c.text_baseline(0)
+    let every = if w < 640.0 { 20_000.0 } else { 10_000.0 }
+    let mark = std.f64.floor(now / every) * every
+    while now - mark < SPAN {
+        let x = strip_x(mark, now, w)
+        if x >= 44.0 && x <= w - 42.0 { c.fill_text(clock_text(mark.to_i64(), s.clock), x.to_f32(), (h - 8.0).to_f32()) }
+        mark = mark - every
+    }
+    trace(mut c, s, ink, now, w, base)
+    cmds.canvas2d_owned("#trace", c.to_vec())
+    hover_strip(mut s, mut cmds, now, w)
+}
+
+/// The paper moves with the trace, so its lines are anchored to time.
+priv fn paper(mut c: web.Canvas2d, ink: Ink, now: f64, w: f64, h: f64, base: f64) {
+    let shift = modulo(now * ((w - PEN) / SPAN), CELL * 5.0)
+    for bold in 0..2 {
+        let step = if bold == 1 { CELL * 5.0 } else { CELL }
+        c.begin_path()
+        let x = -shift
+        while x < w + step { move_to(mut c, x, 0.0); line_to(mut c, x, h); x = x + step }
+        let y = modulo(base, step)
+        while y < h { move_to(mut c, 0.0, y + 0.5); line_to(mut c, w, y + 0.5); y = y + step }
+        c.stroke_style(if bold == 1 { ink.bold } else { ink.fine })
+        c.line_width(if bold == 1 { 1.0 } else { 0.7 })
+        c.stroke()
+    }
+}
+
+/// One heartbeat, as distances along the strip and shares of its height. The first three and last
+/// three points are the small waves around it, drawn only where there is room.
+priv const WAVE: [(f64, f64); 11] = [
+    (-10.0, 0.0), (-7.5, 0.13), (-5.0, 0.0),
+    (-2.2, 0.0), (-1.5, -0.1), (0.0, 1.0), (1.8, -0.24), (2.8, 0.0),
+    (6.0, 0.0), (9.0, 0.2), (12.5, 0.0),
+]
+
+priv fn trace(mut c: web.Canvas2d, s: State, ink: Ink, now: f64, w: f64, base: f64) {
+    let pen = w - PEN
+    // Without a signal the trace stops where the link was lost.
+    let end = if s.link.up { pen } else { std.f64.clamp(strip_x(s.link.since.to_f64(), now, w), -10.0, pen) }
+    c.begin_path()
+    move_to(mut c, -10.0, base)
+    let y = base
+    let n = s.beats.len()
+    for i in 0..n {
+        let b = s.beats[i]
+        let x = strip_x(beat_at(b), now, w)
+        let left = if i > 0 { x - strip_x(beat_at(s.beats[i - 1]), now, w) } else { 99.0 }
+        let right = if i + 1 < n { strip_x(beat_at(s.beats[i + 1]), now, w) - x } else { 99.0 }
+        let wide = left > 20.0 && right > 20.0
+        let tall = std.f64.min(
+            if b.n > 0 { 34.0 + 11.0 * std.f64.log2(b.n.to_f64()) } else { 9.0 + std.f64.log2(b.stats.to_f64() + 1.0) },
+            base - 44.0,
+        )
+        for k in 0..WAVE.len() {
+            if !wide && (k < 3 || k > 7) { continue }
+            let (dx, dy) = WAVE[k]
+            if x + dx <= end { y = base - dy * tall; line_to(mut c, x + dx, y) }
+        }
+    }
+    let fresh = end == pen && n > 0 && pen - strip_x(beat_at(s.beats[n - 1]), now, w) < 2.0
+    if !fresh { y = base }
+    line_to(mut c, end, y)
+    c.stroke_style(ink.ink)
+    c.line_width(1.7)
+    c.line_join(1)
+    c.stroke()
+    if !s.link.up {
+        c.begin_path()
+        c.line_dash(2.0, 6.0)
+        move_to(mut c, std.f64.max(0.0, end), base)
+        line_to(mut c, pen, base)
+        c.stroke_style(ink.blood)
+        c.stroke()
+        c.line_dash(0.0, 0.0)
+        y = base
+    }
+    dot(mut c, pen, y, 4.0, ink.blood)
+}
+
+priv fn hover_strip(mut s: State, mut cmds: web.Cmds<Msg>, now: f64, w: f64) -> bool {
+    let words: str = ""
+    if s.hover is .Some(px) {
+        if near_beat(s, px) is .Some(b) {
+            let topic = s.topics[b.topic].last.topic
+            words = if b.n > 1 { "${b.n} messages, last on $topic" } else if b.n == 1 { topic.clone() }
+                else { counted(b.stats, "broker statistic") }
+            place_tip(mut cmds, "#strip-tip", words, strip_x(beat_at(b), now, w), true, w)
+        }
+    }
+    let moved = words != s.tip
+    s.tip = words
+    moved
+}
+
+/// Puts a tip beside `x` but inside the canvas. Its text is monospaced, so its width is known.
+priv fn place_tip(mut cmds: web.Cmds<Msg>, sel: str, words: str, x: f64, centred: bool, w: f64) {
+    let wide = std.f64.min(TIP_CHAR * std.text.char_count(words).to_f64() + 18.0, std.f64.min(340.0, w - 16.0))
+    let left = if centred { x - wide / 2.0 } else { x + 10.0 }
+    let px = std.f64.floor(std.f64.clamp(left, 8.0, std.f64.max(8.0, w - wide - 8.0))).to_u64()
+    cmds.set_style_sel(sel, "left", "${px}px")
+}
+priv const TIP_CHAR: f64 = 6.9
+
+// The chart: one line of one topic's readings over time, with a crosshair.
+
+priv struct Scale { w: f64, h: f64, right: f64, t0: f64, t1: f64, lo: f64, hi: f64 }
+priv const LEFT: f64 = 16.0
+priv const TOP: f64 = 20.0
+priv const BOTTOM: f64 = 32.0
+
+priv fn scale_of(points: Vec<Reading>, size: web.Rect) -> Scale {
+    let lo = points[0].v
+    let hi = lo
+    for p in points { lo = std.f64.min(lo, p.v); hi = std.f64.max(hi, p.v) }
+    if lo == hi { lo = lo - 1.0; hi = hi + 1.0 }
+    let longest = std.num.max(number_text(lo).len(), number_text(hi).len())
+    let t0 = points[0].at.to_f64()
+    Scale {
+        // The border takes a pixel on each side.
+        w: size.width - 2.0, h: size.height - 2.0, right: 24.0 + 7.9 * longest.to_f64(),
+        t0, t1: std.f64.max(points[points.len() - 1].at.to_f64(), t0 + 1.0), lo, hi,
+    }
+}
+priv fn Scale.x(k: Scale, at: i64) -> f64 { LEFT + (at.to_f64() - k.t0) * (k.w - LEFT - k.right) / (k.t1 - k.t0) }
+priv fn Scale.y(k: Scale, v: f64) -> f64 { k.h - BOTTOM - (v - k.lo) * (k.h - TOP - BOTTOM) / (k.hi - k.lo) }
+
+priv fn near_reading(points: Vec<Reading>, k: Scale, px: f64) -> Reading {
+    let best = points[0]
+    for p in points { if std.f64.abs(k.x(p.at) - px) < std.f64.abs(k.x(best.at) - px) { best = p } }
+    best
+}
+
+priv fn hover_plot(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    let points = s.readings()
+    let .Some(px) = s.plot_x else { return false }
+    let .Some(size) = s.plot else { return false }
+    if points.len() < 2 { return false }
+    let k = scale_of(points, size)
+    let near = near_reading(points, k, px)
+    let words: str = "${number_text(near.v)} at ${s.when(near.at)}"
+    if words == s.plot_tip { return false }
+    place_tip(mut cmds, "#plot-tip", words, k.x(near.at), false, k.w)
+    s.plot_tip = words
+    draw_plot(s, mut cmds)
+    true
+}
+
+pub fn draw_plot(s: State, mut cmds: web.Cmds<Msg>) {
+    let points = s.readings()
+    let .Some(size) = s.plot else { return }
+    if points.len() < 2 || size.width < 80.0 { return }
+    let ink = ink_of(s.dark())
+    let k = scale_of(points, size)
+    let c = web.Canvas2d.new()
+    c.size(k.w.to_f32(), k.h.to_f32(), size.dpr.to_f32())
+    c.fill_style(ink.paper)
+    c.fill_rect(0.0, 0.0, k.w.to_f32(), k.h.to_f32())
+    let edge = k.w - k.right + 6.0
+    c.begin_path()
+    for i in 0..5 {
+        let y = std.f64.floor(TOP + i.to_f64() * (k.h - TOP - BOTTOM) / 4.0 + 0.5) + 0.5
+        move_to(mut c, LEFT, y)
+        line_to(mut c, edge, y)
+    }
+    c.stroke_style(ink.fine)
+    c.line_width(1.0)
+    c.stroke()
+
+    c.font("11px \"Martian Mono\", monospace")
+    c.fill_style(ink.muted)
+    c.text_align(0)
+    c.text_baseline(2)
+    for v in [k.lo, k.hi] { c.fill_text(number_text(v), (edge + 6.0).to_f32(), k.y(v).to_f32()) }
+    c.text_baseline(0)
+    let foot = (k.h - 11.0).to_f32()
+    c.fill_text(s.when(points[0].at), LEFT.to_f32(), foot)
+    c.text_align(2)
+    c.fill_text(s.when(points[points.len() - 1].at), edge.to_f32(), foot)
+
+    // Values hold until the next message, so the line steps instead of inventing a slope.
+    c.begin_path()
+    for i in 0..points.len() {
+        let x = k.x(points[i].at)
+        if i == 0 { move_to(mut c, x, k.y(points[0].v)) } else {
+            line_to(mut c, x, k.y(points[i - 1].v))
+            line_to(mut c, x, k.y(points[i].v))
+        }
+    }
+    c.stroke_style(ink.blood)
+    c.line_width(2.0)
+    c.line_join(1)
+    c.stroke()
+
+    let at = points[points.len() - 1]
+    if s.plot_x is .Some(px) {
+        at = near_reading(points, k, px)
+        c.begin_path()
+        move_to(mut c, k.x(at.at), TOP)
+        line_to(mut c, k.x(at.at), k.h - BOTTOM)
+        c.stroke_style(ink.muted)
+        c.line_width(1.0)
+        c.stroke()
+    }
+    dot(mut c, k.x(at.at), k.y(at.v), 6.0, ink.paper)
+    dot(mut c, k.x(at.at), k.y(at.v), 4.0, ink.blood)
+    cmds.canvas2d_owned("#plot-line", c.to_vec())
+}

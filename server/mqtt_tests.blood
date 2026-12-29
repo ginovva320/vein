@@ -1,0 +1,63 @@
+namespace vein.mqtt
+
+priv fn publish_packet(head: u8, topic: str, id: Option<u16>, props: [u8], payload: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    push_text(mut body, topic)
+    if id is .Some(n) { body.push_u16_be(n) }
+    push_varint(mut body, props.len())
+    body.push_bytes(props)
+    body.push_bytes(payload)
+    let out = std.bytes.Bytes.new()
+    push_packet(mut out, head, body)
+    out
+}
+
+test "a CONNECT is the bytes the specification asks for" {
+    let out = std.bytes.Bytes.new()
+    push_connect(mut out, Login { client_id: "v" })
+    let want: [u8; 16] = [0x10, 14, 0, 4, 77, 81, 84, 84, 5, 2, 0, 30, 0, 0, 1, 118]
+    assert std.bytes.eq(out.view_of(), want)
+}
+
+test "a retained QoS 1 publish keeps its flags, skips properties and is acknowledged" {
+    let rx = publish_packet(0x33, "home/temp", .Some(513), [1, 1], b"21.5")
+    let .Packet { packet, used } = decode(rx.view_of(), 1000) else { assert false; return }
+    assert used == rx.len()
+    let ack = std.bytes.Bytes.new()
+    push_reply(mut ack, packet)
+    let want: [u8; 4] = [0x40, 2, 2, 1]
+    assert std.bytes.eq(ack.view_of(), want)
+    let .Message(m) = packet else { assert false; return }
+    assert m.topic == "home/temp" && m.qos == 1 && m.retain && m.id == 513
+    assert std.bytes.eq(m.payload.view_of(), b"21.5")
+}
+
+test "every truncation of a packet asks for more bytes" {
+    let rx = publish_packet(0x30, "a/b", .None, [], b"hello")
+    for n in 0..rx.len() {
+        assert decode(rx.view_of()[0..n], 1000) is .Incomplete
+    }
+}
+
+test "a packet split at a two byte length still decodes" {
+    let big: Vec<u8> = Vec.filled(300, 120)
+    let rx = publish_packet(0x30, "big", .None, [], big.view_of())
+    let .Packet { packet, used } = decode(rx.view_of(), 1000) else { assert false; return }
+    let .Message(m) = packet else { assert false; return }
+    assert used == rx.len() && m.payload.len() == 300
+}
+
+test "oversized and corrupt packets are refused, not trapped" {
+    let rx = publish_packet(0x30, "a/b", .None, [], b"hello")
+    assert decode(rx.view_of(), 4) is .Malformed { .. }
+    let long_topic: [u8; 4] = [0x30, 2, 255, 255]
+    assert decode(long_topic, 1000) is .Malformed { .. }
+    let endless: [u8; 6] = [0x30, 255, 255, 255, 255, 1]
+    assert decode(endless, 1000) is .Malformed { .. }
+}
+
+test "any bytes decode without trapping" (seed: u64, mut random: std.Tape) {
+    let rx: Vec<u8> = []
+    for _ in 0..random.pick(40) { rx.push(random.pick(256).to_u8()) }
+    let _ = decode(rx.view_of(), 1000)
+}
